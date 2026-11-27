@@ -289,33 +289,60 @@ def test_apptest_renderizacao_e_fluxo_basico_streamlit(
     assert not at.exception
     assert any("Pode me enviar uma foto" in md.value for md in at.markdown)
 
-    # 2. Processa documento canônico da Carla -> exibe Espelho de Validação + alerta divergência
+    # 2. Processa documento canônico da Carla -> exibe Espelho de Validação somente leitura (sem formulário)
     at.button(key="btn_proc_105").click().run()
     assert not at.exception
     assert len(at.warning) >= 1
     assert any("O que o Agente A1 leu no documento" in md.value for md in at.markdown)
     assert any("Dados lidos no documento" in md.value for md in at.markdown)
+    assert not any(
+        t.key and t.key.startswith("toggle_editar_") for t in at.toggle
+    )  # Formulário de edição removido para colaborador
 
     # 3. Confirma em 1 clique no Espelho (origem IA)
     at.button(key="btn_conf_105").click().run()
     assert not at.exception
     assert at.session_state["painel_casos"][105].estado_atual == "VALIDADO"
 
-    # 4. Cria Caso 106, processa e testa edição guiada (origem MANUAL)
+    # 4. Cria Caso 106 e testa 2 conversas de reenvio da LLM + escalonamento ao RH no 3º envio ilegível
     at.button(key="sim_btn_novo_caso").click().run()
     assert not at.exception
     assert at.session_state["painel_id_caso_ativo"] == 106
 
+    at.selectbox(key="sel_amostra_106").set_value("atestado_borrado_ilegivel (PNG)").run()
     at.button(key="btn_proc_106").click().run()
     assert not at.exception
-    at.toggle(key="toggle_editar_106").set_value(True).run()
-    assert not at.exception
-    at.text_input(key="hitl_num_106").set_value("654321").run()
-    at.button(key="btn_conf_editado_106").click().run()
+    caso_106 = at.session_state["painel_casos"][106]
+    assert caso_106.estado_atual == "NOVO"
+    assert caso_106.tentativas_extracao == 1
+    assert caso_106.escalado_rh is False
+
+    at.button(key="btn_proc_106").click().run()
     assert not at.exception
     caso_106 = at.session_state["painel_casos"][106]
-    assert caso_106.estado_atual == "VALIDADO"
-    assert caso_106.trocas[-1].resultado["payload"]["origem"] == "MANUAL"
+    assert caso_106.estado_atual == "NOVO"
+    assert caso_106.tentativas_extracao == 2
+    assert caso_106.escalado_rh is False
+    assert any("RH vai entrar em contato" in md.value for md in at.markdown)
+
+    at.button(key="btn_proc_106").click().run()
+    assert not at.exception
+    caso_106 = at.session_state["painel_casos"][106]
+    assert caso_106.estado_atual == "ESCALADO"
+    assert caso_106.escalado_rh is True
+    assert any("O RH vai entrar em contato com você" in w.value for w in at.warning)
+
+    # 4b. Cria Caso 107 e testa botão "Dados incorretos — Falar com o RH" sem formulário
+    at.button(key="sim_btn_novo_caso").click().run()
+    assert not at.exception
+    assert at.session_state["painel_id_caso_ativo"] == 107
+    at.button(key="btn_proc_107").click().run()
+    assert not at.exception
+    at.button(key="btn_escalar_rh_107").click().run()
+    assert not at.exception
+    caso_107 = at.session_state["painel_casos"][107]
+    assert caso_107.estado_atual == "ESCALADO"
+    assert caso_107.escalado_rh is True
 
     # 5. Alterna para Modo Apresentação sem erros
     at.radio(key="painel_modo_visao").set_value("apresentacao").run()
@@ -324,7 +351,7 @@ def test_apptest_renderizacao_e_fluxo_basico_streamlit(
     assert not at.exception
 
     # 6. Testa replay idempotente e diagnóstico pré-voo
-    at.button(key="btn_replay_106").click().run()
+    at.button(key="btn_replay_107").click().run()
     assert not at.exception
     assert any("Idempotência 100% íntegra" in s.value for s in at.success)
 
@@ -529,10 +556,10 @@ def test_card_campo_revisao_cid_exibe_nome_e_descricao_doenca() -> None:
     assert renderizar_detalhes_doenca_cid(None) == ""
 
 
-def test_apptest_fluxo_4a_4b_modo_manual_e_bloqueio_cid(
+def test_apptest_fluxo_4a_4b_sem_formulario_manual_e_bloqueio_cid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Valida via AppTest o retorno 4A (Modo A1 e Manual), 4B (bloqueio) e auditoria."""
+    """Valida via AppTest o retorno 4A (A1 Recepção), bloqueio de edição e retorno 4B ao RH."""
     monkeypatch.setenv("GROQ_API_KEY", "")
     monkeypatch.setenv("POLITICA_CID", "extrair_restrito")
     monkeypatch.setenv("A1_MODO_REPO", "memoria")
@@ -542,36 +569,24 @@ def test_apptest_fluxo_4a_4b_modo_manual_e_bloqueio_cid(
     at.run()
     assert not at.exception
 
-    # 1. Processa documento canônico (J06.9) -> Ramo 4A no Modo A1 Recepção
+    # 1. Processa documento canônico (J06.9) -> Ramo 4A no Modo A1 Recepção (somente leitura)
     at.button(key="btn_proc_105").click().run()
     assert not at.exception
     caso_105 = at.session_state["painel_casos"][105]
     assert caso_105.ultima_revisao_colaborador["permite_confirmar_direto"] is True
+    assert caso_105.ultima_revisao_colaborador["permite_editar"] is False
     val_105 = caso_105.ultima_revisao_colaborador["validacao_cid"]
     assert val_105["status_validacao"] == "CID Validada / Correta"
     assert val_105["origem_preenchimento"] == "A1_RECEPCAO"
     assert at.button(key="btn_conf_105").disabled is False
+    assert not any(t.key and t.key.startswith("toggle_editar_") for t in at.toggle)
 
-    # 2. Abre Modo Manual -> digita CID inválida ("INVALIDO") -> Ramo 4B bloqueia salvar/confirmar
-    at.toggle(key="toggle_editar_105").set_value(True).run()
-    assert not at.exception
-    at.text_input(key="hitl_cid_105").set_value("INVALIDO").run()
-    assert not at.exception
-    assert at.button(key="btn_conf_editado_105").disabled is True
-    assert any("CID não encontrado" in err.value for err in at.error)
-
-    # 3. Corrige no Modo Manual para CID válida ("M54.5") -> atualiza descrição oficial e libera
-    at.text_input(key="hitl_cid_105").set_value("M54.5").run()
-    assert not at.exception
-    assert at.button(key="btn_conf_editado_105").disabled is False
-    assert any("Dor lombar baixa" in md.value for md in at.markdown)
-    assert any("Origem: Manual" in md.value for md in at.markdown)
-
-    at.button(key="btn_conf_editado_105").click().run()
+    # 2. Confirma diretamente (origem A1_RECEPCAO / IA)
+    at.button(key="btn_conf_105").click().run()
     assert not at.exception
     caso_final = at.session_state["painel_casos"][105]
     assert caso_final.estado_atual == "VALIDADO"
     val_final = caso_final.trocas[-1].resultado["payload"]["validacao_cid"]
     assert val_final["status_validacao"] == "CID Validada / Correta"
-    assert val_final["origem_preenchimento"] == "MANUAL"
-    assert val_final["codigo_cid"] == "M54.5"
+    assert val_final["origem_preenchimento"] == "A1_RECEPCAO"
+    assert val_final["codigo_cid"] == "J06.9"

@@ -166,7 +166,7 @@ def test_documento_ilegivel_duplicado_manual_e_payload_invalido(tmp_path) -> Non
     cfg = A1Config(groq_api_key="", politica_extrair_cid=True)
     servico = ServicoA1(repositorio=repo, llm=mock_llm, config=cfg)
 
-    # 1. Documento em branco -> legibilidade = "ilegivel", estado NOVO, sem gravar
+    # 1. Documento em branco -> legibilidade = "ilegivel", estado NOVO, LLM conversa pedindo foto melhor, sem gravar
     img_branca = tmp_path / "branca.png"
     Image.new("RGB", (300, 200), "white").save(img_branca)
     t_ilegivel = copy.deepcopy(
@@ -178,14 +178,18 @@ def test_documento_ilegivel_duplicado_manual_e_payload_invalido(tmp_path) -> Non
     assert res_ilegivel["status"] == "PRECISA_HUMANO"
     assert res_ilegivel["estado_proposto"] == "NOVO"
     assert res_ilegivel["payload"]["atestado_extraido"]["legibilidade"] == "ilegivel"
+    assert res_ilegivel["payload"]["tentativa_extracao"] == 1
+    assert res_ilegivel["payload"]["tentativas_restantes"] == 1
+    assert res_ilegivel["payload"]["escalado_rh"] is False
     assert res_ilegivel["eventos"] == []
-    assert res_ilegivel["decisao"]["usou_llm"] is False
+    assert res_ilegivel["decisao"]["usou_llm"] is True
     assert len(repo.atestados) == 0
 
     # 2. Documento válido + duplicado com novo id_mensagem
     t_doc = _carregar_fixture("a1.processar_documento/carla_divergencia_dias.tarefa.json")
     res_doc = servico.executar(t_doc)
     assert res_doc["payload"]["atestado_extraido"]["cid"] == "J06.9"
+    assert res_doc["payload"]["revisao_colaborador"]["permite_editar"] is False
 
     t_dup = copy.deepcopy(t_doc)
     t_dup["id_mensagem"] = "t-dup-02"
@@ -194,11 +198,12 @@ def test_documento_ilegivel_duplicado_manual_e_payload_invalido(tmp_path) -> Non
     assert "já foi recebido" in res_dup["saidas"][0]["texto"]
     assert len(repo.atestados) == 1
 
-    # 3. Confirmação com campos_corrigidos -> origem MANUAL e preserva CRM/SP 123456
+    # 3. Confirmação com campos_corrigidos pelo RH -> origem MANUAL e preserva CRM/SP 123456
     t_manual = copy.deepcopy(
         _carregar_fixture("a1.confirmar/carla_confirmado_ia.tarefa.json")
     )
     t_manual["id_mensagem"] = "t-manual-03"
+    t_manual["contexto"]["perfil"] = "rh"
     t_manual["payload"]["atestado_confirmado"]["periodo"]["fim"] = "2026-11-12"
     t_manual["payload"]["campos_corrigidos"] = ["periodo.fim"]
     res_manual = servico.executar(t_manual)
@@ -217,6 +222,122 @@ def test_documento_ilegivel_duplicado_manual_e_payload_invalido(tmp_path) -> Non
     assert res_erro["status"] == "ERRO"
     assert res_erro["erro"]["codigo"] == "PAYLOAD_INVALIDO"
     assert res_erro["erro"]["reprocessavel"] is False
+
+
+def test_fluxo_2x_tentativas_llm_escalonamento_rh_e_antifraude(tmp_path: Path) -> None:
+    """Valida 2 conversas de reenvio da LLM, escalonamento ao RH e bloqueio de adulteração."""
+    repo = RepositorioA1Memoria()
+    mock_llm = MockLLM()
+    cfg = A1Config(groq_api_key="", politica_extrair_cid=False)
+    servico = ServicoA1(repositorio=repo, llm=mock_llm, config=cfg)
+
+    base_doc = _carregar_fixture("a1.processar_documento/carla_divergencia_dias.tarefa.json")
+    img_branca_1 = tmp_path / "branca1.png"
+    img_branca_2 = tmp_path / "branca2.png"
+    img_branca_3 = tmp_path / "branca3.png"
+    for idx_img, img_p in enumerate((img_branca_1, img_branca_2, img_branca_3), start=1):
+        im = Image.new("RGB", (300 + idx_img, 200), "white")
+        im.save(img_p)
+
+    # Tentativa 1 ilegível -> LLM conversa pedindo foto melhor (1/2)
+    t1 = copy.deepcopy(base_doc)
+    t1["id_mensagem"] = "t-retry-1"
+    t1["correlacao"]["id_caso"] = 910
+    t1["registro_inicial"]["id_caso"] = 910
+    t1["payload"] = {"arquivo_uri": str(img_branca_1), "mime": "image/png"}
+    r1 = servico.executar(t1)
+    assert r1["status"] == "PRECISA_HUMANO"
+    assert r1["estado_proposto"] == "NOVO"
+    assert r1["decisao"]["usou_llm"] is True
+    assert r1["payload"]["tentativa_extracao"] == 1
+    assert r1["payload"]["tentativas_restantes"] == 1
+    assert r1["payload"]["escalado_rh"] is False
+    assert r1["payload"]["revisao_colaborador"]["requer_novo_arquivo"] is True
+    assert r1["payload"]["revisao_colaborador"]["permite_editar"] is False
+    assert "mais nítido" in r1["saidas"][0]["texto"]
+    assert len(repo.atestados) == 0
+
+    # Tentativa 2 ilegível -> LLM conversa avisando que é a última antes do RH (2/2)
+    t2 = copy.deepcopy(t1)
+    t2["id_mensagem"] = "t-retry-2"
+    t2["payload"] = {"arquivo_uri": str(img_branca_2), "mime": "image/png"}
+    r2 = servico.executar(t2)
+    assert r2["status"] == "PRECISA_HUMANO"
+    assert r2["estado_proposto"] == "NOVO"
+    assert r2["decisao"]["usou_llm"] is True
+    assert r2["payload"]["tentativa_extracao"] == 2
+    assert r2["payload"]["tentativas_restantes"] == 0
+    assert r2["payload"]["escalado_rh"] is False
+    assert "RH vai entrar em contato" in r2["saidas"][0]["texto"]
+    assert len(repo.atestados) == 0
+
+    # Tentativa 3 ilegível -> escala para o RH (estado ESCALADO, sem formulário)
+    t3 = copy.deepcopy(t1)
+    t3["id_mensagem"] = "t-retry-3"
+    t3["payload"] = {"arquivo_uri": str(img_branca_3), "mime": "image/png"}
+    r3 = servico.executar(t3)
+    assert r3["status"] == "PRECISA_HUMANO"
+    assert r3["estado_proposto"] == "ESCALADO"
+    assert r3["payload"]["tentativa_extracao"] == 3
+    assert r3["payload"]["tentativas_restantes"] == 0
+    assert r3["payload"]["escalado_rh"] is True
+    assert r3["payload"]["revisao_colaborador"]["escalado_rh"] is True
+    assert r3["payload"]["revisao_colaborador"]["requer_novo_arquivo"] is False
+    assert r3["payload"]["revisao_colaborador"]["permite_editar"] is False
+    assert "RH vai entrar em contato" in r3["saidas"][0]["texto"]
+    assert r3["saidas"][1]["para"]["perfil"] == "rh"
+    assert r3["eventos"][0]["tipo"] == "atestado.escalado_rh"
+    assert len(repo.atestados) == 0
+
+    # Recuperação em outro caso: 1ª ilegível -> 2ª legível -> confirma com origem IA
+    t_rec_1 = copy.deepcopy(base_doc)
+    t_rec_1["id_mensagem"] = "t-rec-1"
+    t_rec_1["correlacao"]["id_caso"] = 911
+    t_rec_1["registro_inicial"]["id_caso"] = 911
+    t_rec_1["payload"] = {"arquivo_uri": str(img_branca_1), "mime": "image/png"}
+    r_rec_1 = servico.executar(t_rec_1)
+    assert r_rec_1["estado_proposto"] == "NOVO"
+
+    t_rec_2 = copy.deepcopy(base_doc)
+    t_rec_2["id_mensagem"] = "t-rec-2"
+    t_rec_2["correlacao"]["id_caso"] = 911
+    t_rec_2["registro_inicial"]["id_caso"] = 911
+    r_rec_2 = servico.executar(t_rec_2)
+    assert r_rec_2["estado_proposto"] == "RECEBIDO"
+    assert r_rec_2["payload"]["revisao_colaborador"]["permite_editar"] is False
+
+    # Bloqueio antifraude 1: colaborador tenta enviar campos_corrigidos
+    t_fraude_corr = copy.deepcopy(
+        _carregar_fixture("a1.confirmar/carla_confirmado_ia.tarefa.json")
+    )
+    t_fraude_corr["id_mensagem"] = "t-fraude-1"
+    t_fraude_corr["correlacao"]["id_caso"] = 911
+    t_fraude_corr["registro_inicial"]["id_caso"] = 911
+    t_fraude_corr["payload"]["atestado_confirmado"]["periodo"]["fim"] = "2026-11-20"
+    t_fraude_corr["payload"]["campos_corrigidos"] = ["periodo.fim"]
+    r_fraude_corr = servico.executar(t_fraude_corr)
+    assert r_fraude_corr["status"] == "ERRO"
+    assert r_fraude_corr["erro"]["codigo"] == "NAO_AUTORIZADO"
+
+    # Bloqueio antifraude 2: colaborador envia campos_corrigidos=[] mas adultera data no payload
+    t_fraude_sil = copy.deepcopy(t_fraude_corr)
+    t_fraude_sil["id_mensagem"] = "t-fraude-2"
+    t_fraude_sil["payload"]["campos_corrigidos"] = []
+    r_fraude_sil = servico.executar(t_fraude_sil)
+    assert r_fraude_sil["status"] == "ERRO"
+    assert r_fraude_sil["erro"]["codigo"] == "NAO_AUTORIZADO"
+
+    # Confirmação legítima pelo colaborador sem alterações -> OK / IA
+    t_ok = copy.deepcopy(
+        _carregar_fixture("a1.confirmar/carla_confirmado_ia.tarefa.json")
+    )
+    t_ok["id_mensagem"] = "t-ok-911"
+    t_ok["correlacao"]["id_caso"] = 911
+    t_ok["registro_inicial"]["id_caso"] = 911
+    r_ok = servico.executar(t_ok)
+    assert r_ok["status"] == "OK"
+    assert r_ok["estado_proposto"] == "VALIDADO"
+    assert r_ok["payload"]["origem"] == "IA"
 
 
 def test_retomada_confirmacao_apos_reinicio_e_repositorio_padrao_cacheado() -> None:

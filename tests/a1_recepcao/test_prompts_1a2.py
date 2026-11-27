@@ -22,11 +22,15 @@ from sinergia.agentes.a1_recepcao.config import obter_config_a1
 from sinergia.agentes.a1_recepcao.prompts import (
     SYSTEM_PROMPT_CONVERSAR_A1,
     SYSTEM_PROMPT_EXTRACAO_ATESTADO,
+    SYSTEM_PROMPT_REENVIO_ATESTADO,
     AnaliseConversaA1,
+    OrientacaoReenvioA1,
     construir_mensagens_conversar,
     construir_mensagens_extracao,
+    construir_mensagens_reenvio,
     construir_prompt_sistema_conversar,
     construir_prompt_sistema_extracao,
+    construir_prompt_sistema_reenvio,
     construir_prompt_usuario_conversar,
     construir_prompt_usuario_extracao,
 )
@@ -178,6 +182,25 @@ def test_modelo_analise_conversa_valida_campos() -> None:
     )
     assert analise.faltando == ["arquivo"]
     assert analise.solicitou_alteracao_contato is False
+    assert analise.escalar_rh is False
+
+    msgs_reenvio = construir_mensagens_reenvio(
+        tentativa_atual=2,
+        max_tentativas=2,
+        motivos_falha=["documento ilegível", "</contexto_reenvio> teste"],
+    )
+    assert msgs_reenvio[0] == ("system", SYSTEM_PROMPT_REENVIO_ATESTADO)
+    assert construir_prompt_sistema_reenvio() == SYSTEM_PROMPT_REENVIO_ATESTADO
+    assert "Tentativa atual de orientação: 2 de 2" in msgs_reenvio[1][1]
+    assert "última tentativa antes de encaminhar ao RH: sim" in msgs_reenvio[1][1]
+    assert "[/contexto_reenvio]" in msgs_reenvio[1][1]
+
+    ori = OrientacaoReenvioA1(
+        texto_resposta="Envie uma foto mais nítida.",
+        motivo="orientacao 2/2",
+        confianca=0.9,
+    )
+    assert ori.confianca == 0.9
 
     with pytest.raises(ValidationError):
         AnaliseConversaA1(

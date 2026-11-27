@@ -25,6 +25,7 @@ from sinergia.agentes.a1_recepcao import (
     AnaliseConversaA1,
     AtestadoExtraido,
     MockLLM,
+    OrientacaoReenvioA1,
     PeriodoAfastamento,
     ProfissionalExtraido,
     ResultadoOCR,
@@ -33,6 +34,7 @@ from sinergia.agentes.a1_recepcao import (
     detectar_divergencias,
     extrair_atestado_via_llm,
     gerar_mensagem_confirmacao_extracao,
+    gerar_orientacao_reenvio_via_llm,
     obter_cliente_llm,
     obter_config_a1,
     processar_arquivo_atestado,
@@ -237,6 +239,53 @@ def test_mock_llm_conversar_fixture_e_alteracao_contato() -> None:
         "Oi", registro_inicial=tarefa.registro_inicial, llm=mock_sem_faltando
     )
     assert analise_forcada.faltando == ["arquivo"]
+
+    # Pedido de atendimento do RH / impossibilidade de foto
+    analise_rh, dec_rh = analisar_conversa_atestado(
+        "Os dados estão incorretos e não tenho outra foto, quero falar com o RH.",
+        registro_inicial=tarefa.registro_inicial,
+        llm=mock,
+    )
+    assert analise_rh.escalar_rh is True
+    assert "rh" in analise_rh.texto_resposta.lower()
+    assert dec_rh.usou_llm is True
+
+    # Conversas de orientação de reenvio (tentativa 1/2 e 2/2)
+    ori1, dec_ori1 = gerar_orientacao_reenvio_via_llm(
+        tentativa_atual=1,
+        max_tentativas=2,
+        motivos_falha=["documento ilegível"],
+        registro_inicial=tarefa.registro_inicial,
+        llm=mock,
+    )
+    assert dec_ori1.usou_llm is True
+    assert "mais nítido" in ori1.texto_resposta
+    assert "Tentativa 1 de 2" in ori1.texto_resposta
+
+    ori2, dec_ori2 = gerar_orientacao_reenvio_via_llm(
+        tentativa_atual=2,
+        max_tentativas=2,
+        motivos_falha=["datas não identificadas"],
+        registro_inicial=tarefa.registro_inicial,
+        llm=mock,
+    )
+    assert dec_ori2.usou_llm is True
+    assert "RH vai entrar em contato" in ori2.texto_resposta
+
+    mock_custom_ori = MockLLM(
+        reenvio_padrao=OrientacaoReenvioA1(
+            texto_resposta="Mensagem customizada.",
+            motivo="custom",
+            confianca=0.88,
+        )
+    )
+    ori_custom, _ = gerar_orientacao_reenvio_via_llm(
+        tentativa_atual=1,
+        max_tentativas=2,
+        motivos_falha=["borrado"],
+        llm=mock_custom_ori,
+    )
+    assert ori_custom.texto_resposta == "Mensagem customizada."
 
 
 def test_obter_cliente_llm_valida_chave_e_reutiliza_instancia_cacheada() -> None:

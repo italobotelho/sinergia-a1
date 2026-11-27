@@ -119,10 +119,16 @@ def test_campos_guia_v07_baixa_confianca_prazos_legais_e_aliases(tmp_path: Path)
     t_doc["contexto"]["id_empresa"] = 1
     t_doc["payload"] = {"arquivo_uri": str(img), "mime": "image/png"}
 
+    # 1. Baixa confiança em campo essencial (profissional.numero) aciona conversa de reenvio (sem formulário)
     r_doc = agente.executar(t_doc)
     jsonschema.validate(instance=r_doc, schema=schemas_json["ResultadoA1"])
     ResultadoA1.model_validate(r_doc).validar_payload_acao()
-
+    assert r_doc["status"] == "PRECISA_HUMANO"
+    assert r_doc["estado_proposto"] == "NOVO"
+    assert r_doc["payload"]["tentativa_extracao"] == 1
+    assert r_doc["payload"]["tentativas_restantes"] == 1
+    assert r_doc["payload"]["revisao_colaborador"]["permite_editar"] is False
+    assert r_doc["payload"]["revisao_colaborador"]["requer_novo_arquivo"] is True
     ext = r_doc["payload"]["atestado_extraido"]
     assert ext["tipo_documento"] == "declaracao_comparecimento"
     assert ext["periodo"]["dias"] == 30
@@ -132,22 +138,67 @@ def test_campos_guia_v07_baixa_confianca_prazos_legais_e_aliases(tmp_path: Path)
         "origem": "IA",
         "vazio_por_baixa_confianca": True,
     }
-    assert "número do registro profissional" in r_doc["saidas"][0]["texto"]
     campos_div = [d["campo"] for d in r_doc["payload"]["divergencias"]]
     assert "tipo_documento" in campos_div
 
-    # Confirma 30 dias -> deve emitir prazos_legais ["inss_16_dias", "exame_retorno"]
+    # 2. Novo envio com leitura completa dos campos essenciais (apenas municipio com baixa confiança)
+    mock_ok_30d = MockLLM(
+        extracao_padrao=AtestadoExtraido(
+            tipo_documento="declaracao_comparecimento",
+            legibilidade="ok",
+            nome_no_documento="Carla Souza",
+            periodo=PeriodoAfastamento(
+                inicio=date(2026, 11, 1), fim=date(2026, 11, 30)
+            ),
+            data_emissao=date(2026, 11, 1),
+            profissional=ProfissionalExtraido(
+                conselho="CRM", numero="123456", uf="SP"
+            ),
+            cid=None,
+            municipio="Campinas",
+            confianca_campos={
+                "nome_no_documento": 0.95,
+                "periodo.inicio": 0.95,
+                "periodo.fim": 0.95,
+                "data_emissao": 0.92,
+                "profissional.conselho": 0.94,
+                "profissional.numero": 0.95,
+                "profissional.uf": 0.95,
+                "municipio": 0.41,
+            },
+        )
+    )
+    agente_ok = AgenteA1(
+        db=repo,
+        llm=mock_ok_30d,
+        config=A1Config(groq_api_key="", politica_extrair_cid=False),
+    )
+    img2 = tmp_path / "atestado_30d_v2.png"
+    img2_obj = Image.new("RGB", (400, 200), "white")
+    ImageDraw.Draw(img2_obj).text((20, 40), "ATESTADO 30 DIAS V2", fill="black")
+    img2_obj.save(img2)
+    t_doc_2 = copy.deepcopy(t_doc)
+    t_doc_2["id_mensagem"] = "guia-v07-doc-01b"
+    t_doc_2["payload"] = {"arquivo_uri": str(img2), "mime": "image/png"}
+    r_doc_2 = agente_ok.executar(t_doc_2)
+    assert r_doc_2["estado_proposto"] == "RECEBIDO"
+    assert r_doc_2["payload"]["atestado_extraido"]["municipio"] is None
+    assert "município" in r_doc_2["saidas"][0]["texto"]
+
+    # Confirma 30 dias pelo RH (único perfil autorizado a corrigir campos) -> prazos_legais ["inss_16_dias", "exame_retorno"]
     t_conf = copy.deepcopy(_carregar_fixture("a1.confirmar/carla_confirmado_ia.tarefa.json"))
     t_conf["id_mensagem"] = "guia-v07-conf-02"
+    t_conf["contexto"]["perfil"] = "rh"
     t_conf["payload"] = {
         "atestado_confirmado": {
             "periodo": {"inicio": "2026-11-01", "fim": "2026-11-30"},
             "data_emissao": "2026-11-01",
             "profissional": {"conselho": "CRM", "numero": "123456", "uf": "SP"},
+            "municipio": "Campinas",
         },
-        "campos_corrigidos": ["profissional.numero"],
+        "campos_corrigidos": ["municipio"],
     }
-    r_conf = agente.executar(t_conf)
+    r_conf = agente_ok.executar(t_conf)
     jsonschema.validate(instance=r_conf, schema=schemas_json["ResultadoA1"])
     assert r_conf["status"] == "OK"
     assert r_conf["estado_proposto"] == "VALIDADO"
@@ -353,6 +404,8 @@ def test_integridade_duplicidade_sha256_sobreposicao_inativo_e_concorrencia(
     # Colaborador inativo no período -> além da mensagem ao colaborador, envia saída para perfil 'rh'
     t_inativo = copy.deepcopy(t_conf)
     t_inativo["id_mensagem"] = "int-inativo-01"
+    t_inativo["correlacao"]["id_caso"] = 199
+    t_inativo["registro_inicial"]["id_caso"] = 199
     t_inativo["payload"] = {
         "atestado_confirmado": {
             "periodo": {"inicio": "2024-01-01", "fim": "2024-01-03"},
@@ -449,7 +502,7 @@ def test_persistencia_5_tabelas_v07_stateless_auditoria_e_cid_restrito(
     repo = RepositorioA1Memoria()
     cfg_restrito = A1Config(groq_api_key="", politica_extrair_cid=True)
 
-    # 1. Processamento com baixa confiança no número do CRM e CID J06.9
+    # 1. Processamento com baixa confiança no município (não-obrigatório) e CID J06.9
     mock_extrator = MockLLM(
         extracao_padrao=AtestadoExtraido(
             tipo_documento="atestado_medico",
@@ -470,10 +523,10 @@ def test_persistencia_5_tabelas_v07_stateless_auditoria_e_cid_restrito(
                 "periodo.fim": 0.95,
                 "data_emissao": 0.94,
                 "profissional.conselho": 0.96,
-                "profissional.numero": 0.41,
+                "profissional.numero": 0.95,
                 "profissional.uf": 0.96,
                 "cid": 0.93,
-                "municipio": 0.91,
+                "municipio": 0.41,
             },
         )
     )
@@ -485,6 +538,7 @@ def test_persistencia_5_tabelas_v07_stateless_auditoria_e_cid_restrito(
     t_doc["id_mensagem"] = "db5t-doc-01"
     r_doc = agente.executar(t_doc)
     assert r_doc["status"] == "PRECISA_HUMANO"
+    assert r_doc["estado_proposto"] == "RECEBIDO"
 
     pendente = repo.obter_ultimo_atestado_pendente(42)
     assert pendente is not None
@@ -505,23 +559,25 @@ def test_persistencia_5_tabelas_v07_stateless_auditoria_e_cid_restrito(
     assert arquivos[0].mime == "image/png"
 
     campos_ext = {c.nome_campo: c for c in repo.listar_campos_atestado(id_atestado)}
-    assert campos_ext["profissional.numero"].vazio_por_baixa_confianca is True
-    assert campos_ext["profissional.numero"].valor_extraido is None
+    assert campos_ext["municipio"].vazio_por_baixa_confianca is True
+    assert campos_ext["municipio"].valor_extraido is None
     assert campos_ext["periodo.fim"].valor_extraido == "2026-11-11"
     assert campos_ext["cid"].valor_extraido == "J06.9"
 
-    # 2. Simula reinício completo (nova instância sem cache em memória) + correção manual
+    # 2. Simula reinício completo (nova instância sem cache em memória) + correção manual pelo RH
     agente_reiniciado = AgenteA1(db=repo, llm=mock_extrator, config=cfg_restrito)
     t_conf = copy.deepcopy(
         _carregar_fixture("a1.confirmar/carla_confirmado_ia.tarefa.json")
     )
     t_conf["id_mensagem"] = "db5t-conf-02"
+    t_conf["contexto"]["perfil"] = "rh"
     t_conf["payload"] = {
         "atestado_confirmado": {
             "periodo": {"inicio": "2026-11-09", "fim": "2026-11-24"},
             "profissional": {"conselho": "CRM", "numero": "123456", "uf": "SP"},
+            "municipio": "Campinas",
         },
-        "campos_corrigidos": ["periodo.fim", "profissional.numero"],
+        "campos_corrigidos": ["periodo.fim", "municipio"],
     }
     r_conf = agente_reiniciado.executar(t_conf)
     assert r_conf["status"] == "OK"
@@ -542,8 +598,8 @@ def test_persistencia_5_tabelas_v07_stateless_auditoria_e_cid_restrito(
     assert campos_conf["periodo.fim"].valor_extraido == "2026-11-11"
     assert campos_conf["periodo.fim"].valor_confirmado == "2026-11-24"
     assert campos_conf["periodo.fim"].origem == "MANUAL"
-    assert campos_conf["profissional.numero"].valor_confirmado == "123456"
-    assert campos_conf["profissional.numero"].origem == "MANUAL"
+    assert campos_conf["municipio"].valor_confirmado == "Campinas"
+    assert campos_conf["municipio"].origem == "MANUAL"
     assert campos_conf["nome_no_documento"].valor_confirmado == "Carla Souza"
     assert campos_conf["nome_no_documento"].origem == "IA"
     assert campos_conf["cid"].valor_confirmado == "J06.9"
@@ -1207,11 +1263,12 @@ def test_quadro_revisao_atestado_e_reconstrucao_duplicado() -> None:
         },
     )
 
-    # 1. Leitura completa OK com CID habilitado
+    # 1. Leitura completa OK com CID habilitado (espelho somente leitura)
     q_ok = construir_quadro_revisao_atestado(base, [], politica_extrair_cid=True)
     assert q_ok.permite_confirmar_direto is True
-    assert q_ok.permite_editar is True
+    assert q_ok.permite_editar is False
     assert q_ok.requer_novo_arquivo is False
+    assert all(it.editavel is False for it in q_ok.itens)
     assert "CID-10:** J06.9" in q_ok.resumo_markdown
     assert all(it.status == "lido_ok" for it in q_ok.itens)
 

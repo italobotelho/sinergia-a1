@@ -19,7 +19,7 @@
   "saidas": [
     {
       "tipo": "mensagem",
-      "texto": "Acho que há um erro nas datas do atestado. Pode me confirmar de quando até quando é o afastamento?"
+      "texto": "Acho que há um erro nas datas lidas do atestado. Envie uma foto mais nítida ou aguarde o contato do RH."
     }
   ],
   "eventos": [

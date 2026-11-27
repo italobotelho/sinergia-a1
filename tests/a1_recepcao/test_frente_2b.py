@@ -178,6 +178,10 @@ def test_bateria_ocr_e_servico_a1_atinge_meta_80_porcento_e_rejeita_ilegiveis(
         **tarefa_pdf,
         "id_mensagem": "f2b-ruido-conf-02",
         "acao": "a1.confirmar",
+        "contexto": {
+            **tarefa_pdf["contexto"],
+            "perfil": "rh",
+        },
         "payload": {
             "atestado_confirmado": {
                 "periodo": {"inicio": "2026-12-14", "fim": "2026-12-18"},
@@ -252,9 +256,10 @@ def test_quatro_modos_distintos_de_ilegibilidade_png_e_pdf(
             assert res["estado_proposto"] == "NOVO"
             assert res["payload"]["atestado_extraido"]["legibilidade"] == "ilegivel"
             assert res["payload"]["divergencias"] == []
+            assert res["payload"]["escalado_rh"] is False
             assert res["eventos"] == []
-            assert "mais nítido" in res["saidas"][0]["texto"]
-            assert res["decisao"]["usou_llm"] is esperado_usou_llm[amostra.id_amostra]
+            assert "mais nítid" in res["saidas"][0]["texto"]
+            assert res["decisao"]["usou_llm"] is True
 
     assert len(repositorio_memoria_a1.atestados) == 0
 

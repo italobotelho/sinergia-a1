@@ -42,8 +42,8 @@
       }
     ],
     "revisao_colaborador": {
-      "titulo": "Atenção: divergências encontradas — valide os dados",
-      "instrucao_colaborador": "Confira abaixo as informações lidas no seu documento. Confirme se está tudo certo ou informe o que precisa alterar.",
+      "titulo": "Atenção: divergências encontradas — confirme os dados",
+      "instrucao_colaborador": "Confira abaixo as informações lidas no seu documento. Confirme se está tudo certo ou envie uma foto mais nítida caso haja divergência.",
       "legibilidade": "ok",
       "resumo_markdown": "**Dados lidos no documento:**\n- **Tipo:** Atestado médico\n- **Paciente:** Carla Souza\n- **Período:** 09/11/2026 a 11/11/2026 (3 dia(s))\n- **Emissão:** 09/11/2026\n- **Profissional:** CRM/SP 123456\n- **Município:** Campinas",
       "itens": [
@@ -55,7 +55,7 @@
           "valor_informado_antes": null,
           "confianca": null,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": true
         },
         {
@@ -66,7 +66,7 @@
           "valor_informado_antes": null,
           "confianca": 0.96,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": false
         },
         {
@@ -77,7 +77,7 @@
           "valor_informado_antes": null,
           "confianca": 0.96,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": true
         },
         {
@@ -88,7 +88,7 @@
           "valor_informado_antes": null,
           "confianca": 0.95,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": true
         },
         {
@@ -110,7 +110,7 @@
           "valor_informado_antes": null,
           "confianca": 0.95,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": false
         },
         {
@@ -121,7 +121,7 @@
           "valor_informado_antes": null,
           "confianca": 0.97,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": false
         },
         {
@@ -132,7 +132,7 @@
           "valor_informado_antes": null,
           "confianca": 0.97,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": false
         },
         {
@@ -143,7 +143,7 @@
           "valor_informado_antes": null,
           "confianca": 0.97,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": false
         },
         {
@@ -154,7 +154,7 @@
           "valor_informado_antes": null,
           "confianca": 0.95,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": false
         },
         {
@@ -165,19 +165,19 @@
           "valor_informado_antes": null,
           "confianca": 0.94,
           "status": "lido_ok",
-          "editavel": true,
+          "editavel": false,
           "obrigatorio": false
         }
       ],
       "permite_confirmar_direto": true,
-      "permite_editar": true,
+      "permite_editar": false,
       "requer_novo_arquivo": false
     }
   },
   "saidas": [
     {
       "tipo": "mensagem",
-      "texto": "Li no atestado 3 dias (09/11 a 11/11), mas você informou 5. Qual está certo?\n\n**Dados lidos no documento:**\n- **Tipo:** Atestado médico\n- **Paciente:** Carla Souza\n- **Período:** 09/11/2026 a 11/11/2026 (3 dia(s))\n- **Emissão:** 09/11/2026\n- **Profissional:** CRM/SP 123456\n- **Município:** Campinas\n\nConfirme se os dados acima estão corretos ou informe o que deseja alterar."
+      "texto": "Li no atestado 3 dias (09/11 a 11/11), mas você informou 5. Qual está certo?\n\n**Dados lidos no documento:**\n- **Tipo:** Atestado médico\n- **Paciente:** Carla Souza\n- **Período:** 09/11/2026 a 11/11/2026 (3 dia(s))\n- **Emissão:** 09/11/2026\n- **Profissional:** CRM/SP 123456\n- **Município:** Campinas\n\nConfirme se os dados acima estão corretos. Caso algo não confira, envie uma foto mais nítida ou aguarde o contato do RH."
     }
   ],
   "eventos": [

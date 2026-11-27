@@ -704,11 +704,12 @@ def test_retorno_formulario_4a_cid_correta_e_4b_cid_invalida_com_auditoria(
     assert "CID-11" in val_4a["versao_tabela_cid"]
     assert "Status CID:** CID Validada / Correta" in rev_4a["resumo_markdown"]
 
-    # 2. Ramo 4A no Modo Manual (a1.confirmar com correção de CID para M54.5)
+    # 2. Ramo 4A no Modo Manual pelo RH (a1.confirmar com correção de CID para M54.5)
     t_conf_manual = copy.deepcopy(
         _carregar_fixture("a1.confirmar/carla_confirmado_ia.tarefa.json")
     )
     t_conf_manual["id_mensagem"] = "fluxo-4a-manual-02"
+    t_conf_manual["contexto"]["perfil"] = "rh"
     t_conf_manual["payload"]["atestado_confirmado"]["cid"] = "M54.5"
     t_conf_manual["payload"]["campos_corrigidos"] = ["cid"]
     r_conf_manual = agente.executar(t_conf_manual)
@@ -721,7 +722,7 @@ def test_retorno_formulario_4a_cid_correta_e_4b_cid_invalida_com_auditoria(
     assert val_conf_4a["validado_em"]
     assert val_conf_4a["versao_tabela_cid"]
 
-    # 3. Ramo 4B (a1.processar_documento com CID inválida/inexistente ZZ99.9)
+    # 3. Ramo 4B (a1.processar_documento com CID inválida/inexistente ZZ99.9 -> aciona reenvio sem formulário)
     pdf_invalido = _gerar_pdf(
         "cid_invalido.pdf",
         "CID-11: ZZ99.9",
@@ -736,9 +737,13 @@ def test_retorno_formulario_4a_cid_correta_e_4b_cid_invalida_com_auditoria(
     r_4b = agente.executar(t_4b)
 
     assert r_4b["status"] == "PRECISA_HUMANO"
+    assert r_4b["estado_proposto"] == "NOVO"
+    assert r_4b["payload"]["tentativa_extracao"] == 1
     rev_4b = r_4b["payload"]["revisao_colaborador"]
     assert rev_4b["permite_confirmar_direto"] is False
-    assert "revisão humana" in rev_4b["titulo"].lower()
+    assert rev_4b["permite_editar"] is False
+    assert rev_4b["requer_novo_arquivo"] is True
+    assert "reenvio" in rev_4b["titulo"].lower()
     val_4b = rev_4b["validacao_cid"]
     assert val_4b["status_validacao"] == "CID Não Encontrada / Inválida"
     assert val_4b["cid_valida"] is False
@@ -747,8 +752,7 @@ def test_retorno_formulario_4a_cid_correta_e_4b_cid_invalida_com_auditoria(
     assert val_4b["origem_preenchimento"] == "A1_RECEPCAO"
     assert val_4b["validado_em"]
     assert val_4b["versao_tabela_cid"]
-    assert "CID Não Encontrada / Inválida" in r_4b["saidas"][0]["texto"]
-    assert "aprovação automática foi bloqueada" in r_4b["saidas"][0]["texto"]
+    assert "mais nítido" in r_4b["saidas"][0]["texto"]
 
     # 4. Ramo 4B em a1.confirmar bloqueia aprovação com motivo e auditoria
     t_conf_4b = copy.deepcopy(t_conf_manual)
