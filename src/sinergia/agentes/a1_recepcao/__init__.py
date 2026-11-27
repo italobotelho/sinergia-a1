@@ -13,6 +13,7 @@ from sinergia.agentes.a1_recepcao.extrator_llm import (
     MockLLM,
     analisar_conversa_atestado,
     extrair_atestado_via_llm,
+    gerar_orientacao_reenvio_via_llm,
     obter_cliente_llm,
 )
 from sinergia.agentes.a1_recepcao.gerador_sintetico import (
@@ -24,13 +25,18 @@ from sinergia.agentes.a1_recepcao.ocr import processar_arquivo_atestado
 from sinergia.agentes.a1_recepcao.prompts import (
     SYSTEM_PROMPT_CONVERSAR_A1,
     SYSTEM_PROMPT_EXTRACAO_ATESTADO,
+    SYSTEM_PROMPT_REENVIO_ATESTADO,
     AnaliseConversaA1,
+    OrientacaoReenvioA1,
     construir_mensagens_conversar,
     construir_mensagens_extracao,
+    construir_mensagens_reenvio,
     construir_prompt_sistema_conversar,
     construir_prompt_sistema_extracao,
+    construir_prompt_sistema_reenvio,
     construir_prompt_usuario_conversar,
     construir_prompt_usuario_extracao,
+    construir_prompt_usuario_reenvio,
 )
 from sinergia.agentes.a1_recepcao.repositorio import (
     DadosColaboradorCadastro,
@@ -109,6 +115,7 @@ from sinergia.agentes.a1_recepcao.validador import (
     mesclar_atestado_confirmado,
     nomes_compativeis,
     validar_dados_confirmados,
+    verificar_extracao_apta_confirmacao,
 )
 
 __all__ = [
@@ -116,6 +123,7 @@ __all__ = [
     "PROTOCOLO_SINERGIA",
     "SYSTEM_PROMPT_CONVERSAR_A1",
     "SYSTEM_PROMPT_EXTRACAO_ATESTADO",
+    "SYSTEM_PROMPT_REENVIO_ATESTADO",
     "UFS_BRASIL",
     "A1Config",
     "AcaoA1",
@@ -141,6 +149,7 @@ __all__ = [
     "LegibilidadeDocumento",
     "MarcosLegaisAfastamento",
     "MockLLM",
+    "OrientacaoReenvioA1",
     "OrigemDadosAtestado",
     "OrigemPreenchimentoFormulario",
     "PayloadBaixaFisicaResultado",
@@ -184,10 +193,13 @@ __all__ = [
     "cid_sintaxe_valida",
     "construir_mensagens_conversar",
     "construir_mensagens_extracao",
+    "construir_mensagens_reenvio",
     "construir_prompt_sistema_conversar",
     "construir_prompt_sistema_extracao",
+    "construir_prompt_sistema_reenvio",
     "construir_prompt_usuario_conversar",
     "construir_prompt_usuario_extracao",
+    "construir_prompt_usuario_reenvio",
     "construir_quadro_revisao_atestado",
     "criar_app_a1",
     "detectar_divergencias",
@@ -200,6 +212,7 @@ __all__ = [
     "garantir_atestados_sinteticos",
     "gerar_atestados_golden",
     "gerar_mensagem_confirmacao_extracao",
+    "gerar_orientacao_reenvio_via_llm",
     "limpar_cache_idempotencia",
     "mesclar_atestado_confirmado",
     "nomes_compativeis",
@@ -207,4 +220,5 @@ __all__ = [
     "obter_config_a1",
     "processar_arquivo_atestado",
     "validar_dados_confirmados",
+    "verificar_extracao_apta_confirmacao",
 ]

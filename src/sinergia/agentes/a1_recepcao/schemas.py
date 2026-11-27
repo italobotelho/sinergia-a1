@@ -342,7 +342,8 @@ class ItemRevisaoCampo(BaseModel):
         ..., description="Situação da leitura para destaque visual ao colaborador."
     )
     editavel: bool = Field(
-        default=True, description="Indica se o colaborador pode alterar este campo."
+        default=False,
+        description="Indica se o campo pode ser editado (somente leitura para o colaborador).",
     )
     obrigatorio: bool = Field(
         default=False, description="Indica se o campo é obrigatório para confirmar."
@@ -386,8 +387,23 @@ class QuadroRevisaoAtestado(BaseModel):
         description="Lista ordenada de campos para renderização visual no frontend.",
     )
     permite_confirmar_direto: bool = True
-    permite_editar: bool = True
+    permite_editar: bool = False
     requer_novo_arquivo: bool = False
+    escalado_rh: bool = Field(
+        default=False,
+        exclude_if=lambda v: not v,
+        description="Indica se o caso foi escalado ao RH após esgotar as tentativas de extração.",
+    )
+    tentativa_extracao: int | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="Número da tentativa atual de leitura/reenvio do documento.",
+    )
+    max_tentativas_reenvio: int | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="Quantidade máxima de conversas de reenvio antes do escalonamento ao RH.",
+    )
     validacao_cid: RetornoValidacaoCidFormulario | None = Field(
         default=None,
         exclude_if=lambda v: v is None,
@@ -454,6 +470,11 @@ class PayloadProcessarDocumentoTarefa(BaseModel):
     sha256: str | None = Field(
         default=None, description="Hash SHA-256 do arquivo enviado."
     )
+    tentativa_extracao: int | None = Field(
+        default=None,
+        ge=1,
+        description="Número opcional da tentativa atual controlada pelo A0.",
+    )
 
 
 class PayloadProcessarDocumentoResultado(BaseModel):
@@ -464,6 +485,21 @@ class PayloadProcessarDocumentoResultado(BaseModel):
     atestado_extraido: AtestadoExtraido
     divergencias: list[DivergenciaCampo] = Field(default_factory=list)
     revisao_colaborador: QuadroRevisaoAtestado | None = None
+    tentativa_extracao: int | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="Número da tentativa atual quando houve falha de leitura/validação.",
+    )
+    tentativas_restantes: int | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="Quantidade de reenvios ainda disponíveis antes de escalar ao RH.",
+    )
+    escalado_rh: bool = Field(
+        default=False,
+        exclude_if=lambda v: not v,
+        description="True quando as tentativas foram esgotadas e o RH assumirá o atendimento.",
+    )
 
 
 # --- Ação 3: a1.confirmar ---

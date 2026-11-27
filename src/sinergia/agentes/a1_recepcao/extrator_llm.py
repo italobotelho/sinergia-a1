@@ -30,8 +30,10 @@ from pydantic import BaseModel, ValidationError
 from sinergia.agentes.a1_recepcao.config import A1Config, obter_config_a1
 from sinergia.agentes.a1_recepcao.prompts import (
     AnaliseConversaA1,
+    OrientacaoReenvioA1,
     construir_mensagens_conversar,
     construir_mensagens_extracao,
+    construir_mensagens_reenvio,
 )
 from sinergia.agentes.a1_recepcao.schemas import (
     AtestadoExtraido,
@@ -86,6 +88,10 @@ _RE_CID = re.compile(
 )
 _RE_CONTATO = re.compile(
     r"(telefone|celular|whatsapp|e-?mail|@|\(\d{2}\)\s*\d{4,5}[-\s]?\d{4})",
+    re.IGNORECASE,
+)
+_RE_ESCALAR_RH = re.compile(
+    r"(nao\s+consigo|sem\s+outra\s+foto|falar\s+com\s+(?:o\s+)?rh|atendimento\s+(?:do\s+)?rh|chamar\s+(?:o\s+)?rh|formul[aá]rio|dados\s+incorretos|n[aã]o\s+confere)",
     re.IGNORECASE,
 )
 _RE_MUNICIPIO_UF = re.compile(
@@ -284,13 +290,19 @@ def _analisar_conversa_deterministica(mensagens: Any) -> AnaliseConversaA1:
     _, humano = _extrair_texto_mensagens(mensagens)
     match_msg = _RE_MSG_TAG.search(humano)
     msg_colaborador = match_msg.group(1).strip() if match_msg else humano.strip()
+    msg_sem_acento = "".join(
+        ch
+        for ch in unicodedata.normalize("NFKD", msg_colaborador)
+        if not unicodedata.combining(ch)
+    )
 
     match_nome = re.search(r"Primeiro nome do colaborador:\s*([^\n]+)", humano)
     primeiro_nome = match_nome.group(1).strip() if match_nome else None
     tem_doc = "Documento já anexado (`tem_documento`): sim" in humano
     alterou_contato = bool(_RE_CONTATO.search(msg_colaborador))
+    pediu_rh = bool(_RE_ESCALAR_RH.search(msg_sem_acento))
 
-    faltando = [] if tem_doc else ["arquivo"]
+    faltando = [] if (tem_doc or pediu_rh) else ["arquivo"]
     saudacao = f"Entendi, {primeiro_nome}." if primeiro_nome else "Entendi."
 
     if alterou_contato:
@@ -304,6 +316,12 @@ def _analisar_conversa_deterministica(mensagens: Any) -> AnaliseConversaA1:
             if not tem_doc
             else "solicitacao de alteracao de contato"
         )
+    elif pediu_rh:
+        texto_resp = (
+            f"{saudacao} Não disponibilizamos formulário para preenchimento direto pelo colaborador. "
+            "Vou encaminhar seu caso e o RH vai entrar em contato com você para dar andamento."
+        )
+        motivo = "colaborador encaminhado para contato do RH"
     elif not tem_doc:
         texto_resp = f"{saudacao} Pode me enviar uma foto do atestado?"
         motivo = "falta o arquivo"
@@ -317,6 +335,40 @@ def _analisar_conversa_deterministica(mensagens: Any) -> AnaliseConversaA1:
         motivo=motivo,
         confianca=0.95,
         solicitou_alteracao_contato=alterou_contato,
+        escalar_rh=pediu_rh and not alterou_contato,
+    )
+
+
+def _gerar_orientacao_reenvio_deterministica(mensagens: Any) -> OrientacaoReenvioA1:
+    """Heurística offline determinística usada por `MockLLM` para orientar reenvio."""
+    _, humano = _extrair_texto_mensagens(mensagens)
+    match_nome = re.search(r"Primeiro nome do colaborador:\s*([^\n]+)", humano)
+    primeiro_nome = match_nome.group(1).strip() if match_nome else None
+
+    match_tent = re.search(r"Tentativa atual de orientação:\s*(\d+)\s+de\s+(\d+)", humano)
+    tentativa = int(match_tent.group(1)) if match_tent else 1
+    max_tent = int(match_tent.group(2)) if match_tent else 2
+    ultima = "É a última tentativa antes de encaminhar ao RH: sim" in humano
+
+    match_motivos = re.search(r"Motivos detectados na tentativa:\s*([^\n<]+)", humano)
+    motivos = match_motivos.group(1).strip() if match_motivos else "leitura insuficiente do documento"
+
+    saudacao = f"Olá, {primeiro_nome}." if primeiro_nome else "Olá."
+    aviso_ultima = (
+        f" Esta é a tentativa {tentativa} de {max_tent}: se ainda não for possível ler com segurança, "
+        "o RH vai entrar em contato com você para prosseguir."
+        if ultima or tentativa >= max_tent
+        else f" (Tentativa {tentativa} de {max_tent})."
+    )
+    texto_resp = (
+        f"{saudacao} Não consegui ler seu atestado com segurança ({motivos}). "
+        "Pode enviar uma foto ou PDF mais nítido, com boa iluminação e o documento inteiro sem cortes?"
+        f"{aviso_ultima}"
+    )
+    return OrientacaoReenvioA1(
+        texto_resposta=texto_resp,
+        motivo=f"orientacao de reenvio {tentativa}/{max_tent} solicitada ao colaborador",
+        confianca=0.95,
     )
 
 
@@ -352,6 +404,16 @@ class _RunnableEstruturadoMock[TModel: BaseModel]:
                 res = _analisar_conversa_deterministica(mensagens)
             return self._schema.model_validate(res)
 
+        if issubclass(self._schema, OrientacaoReenvioA1):
+            handler = self._mock_llm.reenvio_padrao
+            if callable(handler):
+                res = handler(mensagens)
+            elif handler is not None:
+                res = handler.model_copy(deep=True)
+            else:
+                res = _gerar_orientacao_reenvio_deterministica(mensagens)
+            return self._schema.model_validate(res)
+
         raise TypeError(f"Schema não suportado pelo MockLLM: {self._schema!r}")
 
 
@@ -364,10 +426,12 @@ class MockLLM:
         nome_modelo: str = "mock/sinergia-a1",
         extracao_padrao: AtestadoExtraido | Callable[[Any], AtestadoExtraido] | None = None,
         conversa_padrao: AnaliseConversaA1 | Callable[[Any], AnaliseConversaA1] | None = None,
+        reenvio_padrao: OrientacaoReenvioA1 | Callable[[Any], OrientacaoReenvioA1] | None = None,
     ) -> None:
         self.nome_modelo = nome_modelo
         self.extracao_padrao = extracao_padrao
         self.conversa_padrao = conversa_padrao
+        self.reenvio_padrao = reenvio_padrao
         self.chamadas: int = 0
 
     def with_structured_output[TModel: BaseModel](
@@ -683,3 +747,46 @@ def analisar_conversa_atestado(
         modelo=_obter_nome_modelo(cliente, cfg),
     )
     return analise, decisao
+
+
+def gerar_orientacao_reenvio_via_llm(
+    *,
+    tentativa_atual: int,
+    max_tentativas: int,
+    motivos_falha: Sequence[str],
+    registro_inicial: RegistroInicialCaso | None = None,
+    llm: Any | None = None,
+    config: A1Config | None = None,
+) -> tuple[OrientacaoReenvioA1, DecisaoAgente]:
+    """Aciona o LLM para conversar com o colaborador pedindo foto mais nítida."""
+    cfg = config or obter_config_a1()
+    mensagens = construir_mensagens_reenvio(
+        tentativa_atual=tentativa_atual,
+        max_tentativas=max_tentativas,
+        motivos_falha=list(motivos_falha),
+        registro_inicial=registro_inicial,
+    )
+    cliente = llm if llm is not None else obter_cliente_llm(config=cfg)
+    try:
+        orientacao = _invocar_estruturado(cliente, OrientacaoReenvioA1, mensagens)
+        decisao = DecisaoAgente(
+            motivo=orientacao.motivo,
+            usou_llm=True,
+            confianca=round(max(0.0, min(1.0, float(orientacao.confianca))), 4),
+            modelo=_obter_nome_modelo(cliente, cfg),
+        )
+        return orientacao, decisao
+    except Exception as exc:  # pragma: no cover - fallback defensivo em falha transitória
+        _LOGGER.warning(
+            "Fallback na orientacao de reenvio via LLM (%s): %s",
+            type(exc).__name__,
+            exc,
+        )
+        orientacao = _gerar_orientacao_reenvio_deterministica(mensagens)
+        decisao = DecisaoAgente(
+            motivo=orientacao.motivo,
+            usou_llm=False,
+            confianca=orientacao.confianca,
+            modelo=None,
+        )
+        return orientacao, decisao

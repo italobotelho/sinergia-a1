@@ -357,7 +357,7 @@ def _formatar_profissional_resumo(extraido: AtestadoExtraido) -> str:
     if partes:
         sufixo = " (registro com baixa confiança)" if baixa_prof else ""
         return f"{' '.join(partes)}{sufixo}"
-    return "Baixa confiança (informar)" if baixa_prof else "Não identificado"
+    return "Baixa confiança — reenviar foto" if baixa_prof else "Não identificado"
 
 
 def _formatar_valor_resumo(
@@ -369,10 +369,58 @@ def _formatar_valor_resumo(
 ) -> str:
     meta = extraido.campos.get(campo)
     if meta is not None and meta.vazio_por_baixa_confianca:
-        return "Baixa confiança (informar)"
+        return "Baixa confiança — reenviar foto"
     if valor is None:
         return "Não identificado"
     return exibicao_customizada if exibicao_customizada is not None else str(valor)
+
+
+def verificar_extracao_apta_confirmacao(
+    extraido: AtestadoExtraido,
+    *,
+    validacao_cid: RetornoValidacaoCidFormulario | None = None,
+    conselhos_aceitos: Collection[str] = CONSELHOS_ACEITOS_PADRAO,
+) -> list[str]:
+    """Verifica se os dados extraídos são legíveis e suficientes para confirmação direta."""
+    motivos: list[str] = []
+    if extraido.legibilidade == "ilegivel":
+        motivos.append("documento ilegível ou sem conteúdo suficiente")
+        return motivos
+
+    inicio = extraido.periodo.inicio
+    fim = extraido.periodo.fim
+    if inicio is None or fim is None:
+        motivos.append(
+            "datas de início e/ou término do afastamento não identificadas com segurança"
+        )
+    elif fim < inicio:
+        motivos.append("data de término anterior à data de início")
+    elif extraido.data_emissao is not None and extraido.data_emissao > fim:
+        motivos.append("data de emissão posterior ao término do afastamento")
+
+    prof = extraido.profissional
+    informou_profissional = any(
+        valor is not None for valor in (prof.conselho, prof.numero, prof.uf)
+    )
+    if informou_profissional:
+        conselhos_norm = {c.strip().upper() for c in conselhos_aceitos}
+        if (
+            not prof.conselho
+            or prof.conselho not in conselhos_norm
+            or not prof.numero
+            or not prof.uf
+            or prof.uf not in UFS_BRASIL
+        ):
+            motivos.append(
+                "dados do profissional de saúde (conselho, número ou UF) incompletos ou ilegíveis"
+            )
+
+    if validacao_cid is not None and not validacao_cid.cid_valida:
+        motivos.append(
+            f"código CID '{validacao_cid.codigo_cid}' inválido ou não localizado"
+        )
+
+    return motivos
 
 
 def construir_quadro_revisao_atestado(
@@ -381,8 +429,11 @@ def construir_quadro_revisao_atestado(
     *,
     politica_extrair_cid: bool | None = None,
     validacao_cid: RetornoValidacaoCidFormulario | None = None,
+    escalado_rh: bool = False,
+    tentativa_extracao: int | None = None,
+    max_tentativas_reenvio: int | None = None,
 ) -> QuadroRevisaoAtestado:
-    """Constrói o espelho determinístico dos campos lidos pelo LLM para revisão humana."""
+    """Constrói o espelho somente leitura dos campos lidos pelo LLM para conferência."""
     incluir_cid = bool(politica_extrair_cid) or (extraido.cid is not None) or (
         "cid" in extraido.campos and extraido.campos["cid"].vazio_por_baixa_confianca
     )
@@ -408,7 +459,7 @@ def construir_quadro_revisao_atestado(
                     rotulo=rotulo,
                     valor_lido=None,
                     valor_exibicao=(
-                        "Baixa confiança — conferir/preencher"
+                        "Baixa confiança — reenviar foto"
                         if eh_baixa
                         else "Não identificado"
                     ),
@@ -417,6 +468,27 @@ def construir_quadro_revisao_atestado(
                     editavel=False,
                     obrigatorio=obrigatorio,
                 )
+            )
+        if escalado_rh:
+            return QuadroRevisaoAtestado(
+                titulo="Atendimento encaminhado ao RH",
+                instrucao_colaborador=(
+                    "Não foi possível extrair os dados do atestado com segurança. "
+                    "O RH vai entrar em contato com você para dar andamento ao registro."
+                ),
+                legibilidade="ilegivel",
+                resumo_markdown=(
+                    "**Leitura indisponível:** o documento não pôde ser lido com segurança "
+                    "após as tentativas de reenvio e nenhum registro foi salvo.\n\n"
+                    "O RH foi notificado e vai entrar em contato com você."
+                ),
+                itens=itens_ileg,
+                permite_confirmar_direto=False,
+                permite_editar=False,
+                requer_novo_arquivo=False,
+                escalado_rh=True,
+                tentativa_extracao=tentativa_extracao,
+                max_tentativas_reenvio=max_tentativas_reenvio,
             )
         return QuadroRevisaoAtestado(
             titulo="Documento ilegível — novo envio necessário",
@@ -434,6 +506,9 @@ def construir_quadro_revisao_atestado(
             permite_confirmar_direto=False,
             permite_editar=False,
             requer_novo_arquivo=True,
+            escalado_rh=False,
+            tentativa_extracao=tentativa_extracao,
+            max_tentativas_reenvio=max_tentativas_reenvio,
         )
 
     div_por_campo: dict[str, DivergenciaCampo] = {}
@@ -574,7 +649,7 @@ def construir_quadro_revisao_atestado(
             valor_antes = "CID Não Encontrada / Inválida"
         elif meta is not None and meta.vazio_por_baixa_confianca:
             status_campo = "baixa_confianca"
-            valor_exibicao = "Baixa confiança — conferir/preencher"
+            valor_exibicao = "Baixa confiança — reenviar foto"
             valor_antes = None
         elif valor_lido is None:
             status_campo = "nao_identificado"
@@ -594,7 +669,7 @@ def construir_quadro_revisao_atestado(
                 valor_informado_antes=valor_antes,
                 confianca=confianca,
                 status=status_campo,
-                editavel=editavel,
+                editavel=False,
                 obrigatorio=obrigatorio,
             )
         )
@@ -654,28 +729,48 @@ def construir_quadro_revisao_atestado(
             if validacao_cid.cid_valida and desc_cid:
                 linhas_md.append(f"- **Descrição oficial CID:** {desc_cid}")
 
-    permite_confirmar = bool(
-        inicio is not None and fim is not None and fim >= inicio and not cid_invalida_4b
+    motivos_inapto = verificar_extracao_apta_confirmacao(
+        extraido, validacao_cid=validacao_cid
     )
-    if cid_invalida_4b:
+    permite_confirmar = bool(
+        not escalado_rh
+        and not motivos_inapto
+        and inicio is not None
+        and fim is not None
+        and fim >= inicio
+        and not cid_invalida_4b
+    )
+    if escalado_rh:
+        titulo = "Atendimento encaminhado ao RH"
+        instrucao = (
+            "Não foi possível concluir a leitura segura do atestado. "
+            "O RH vai entrar em contato com você para dar andamento ao registro."
+        )
+    elif cid_invalida_4b:
         titulo = (
-            "Inconsistência no CID — revisão humana necessária"
+            "Inconsistência no CID — reenvio necessário"
             if (not divergencias or all(d.campo == "cid" for d in divergencias))
-            else "Atenção: divergências encontradas — valide os dados"
+            else "Atenção: divergências encontradas — reenvio necessário"
         )
         instrucao = (
             "CID Não Encontrada / Inválida. A aprovação automática foi bloqueada: "
-            "corrija o código CID ou reenvie o documento."
+            "envie uma foto ou PDF mais nítido para nova leitura."
+        )
+    elif motivos_inapto:
+        titulo = "Leitura incompleta — envie uma foto mais nítida"
+        instrucao = (
+            "Alguns dados obrigatórios não puderam ser lidos com segurança. "
+            "Envie uma nova foto ou PDF mais nítido do atestado."
         )
     else:
         titulo = (
-            "Atenção: divergências encontradas — valide os dados"
+            "Atenção: divergências encontradas — confirme os dados"
             if divergencias
-            else "Revise e valide os dados lidos no documento"
+            else "Revise e confirme os dados lidos no documento"
         )
         instrucao = (
             "Confira abaixo as informações lidas no seu documento. "
-            "Confirme se está tudo certo ou informe o que precisa alterar."
+            "Confirme se está tudo certo ou envie uma foto mais nítida caso haja divergência."
         )
     return QuadroRevisaoAtestado(
         titulo=titulo,
@@ -684,8 +779,11 @@ def construir_quadro_revisao_atestado(
         resumo_markdown="\n".join(linhas_md),
         itens=itens,
         permite_confirmar_direto=permite_confirmar,
-        permite_editar=True,
-        requer_novo_arquivo=False,
+        permite_editar=False,
+        requer_novo_arquivo=(not escalado_rh and bool(motivos_inapto)),
+        escalado_rh=escalado_rh,
+        tentativa_extracao=tentativa_extracao,
+        max_tentativas_reenvio=max_tentativas_reenvio,
         validacao_cid=validacao_cid,
     )
 
@@ -743,12 +841,12 @@ def gerar_mensagem_confirmacao_extracao(
         elif div.campo == "cid":
             frase_inicial = (
                 f"O código CID '{div.no_documento}' foi marcado como 'CID Não Encontrada / Inválida' "
-                f"e a aprovação automática foi bloqueada. Corrija o código CID ou reenvie o documento.{sufixo_baixa_conf}"
+                f"e a aprovação automática foi bloqueada. Reenvie uma foto mais nítida do documento.{sufixo_baixa_conf}"
             )
         else:
             frase_inicial = (
                 f"Encontrei diferença em {div.campo} (no documento '{div.no_documento}' vs "
-                f"informado '{div.informado}'). Pode revisar e confirmar os dados corretos?{sufixo_baixa_conf}"
+                f"informado '{div.informado}'). Pode confirmar os dados lidos no documento?{sufixo_baixa_conf}"
             )
     elif divergencias:
         itens = "; ".join(
@@ -756,10 +854,10 @@ def gerar_mensagem_confirmacao_extracao(
             for d in divergencias
         )
         bloqueio_cid_txt = (
-            " Aprovação automática bloqueada por CID Não Encontrada / Inválida — corrija o CID ou reenvie o documento."
+            " Aprovação automática bloqueada por CID Não Encontrada / Inválida — reenvie uma foto mais nítida do documento."
             if (validacao_cid is not None and not validacao_cid.cid_valida)
             or any(d.campo == "cid" for d in divergencias)
-            else " Pode revisar e confirmar os dados corretos?"
+            else " Pode confirmar os dados lidos no documento?"
         )
         frase_inicial = (
             f"Encontrei diferenças entre o atestado e o informado inicialmente ({itens})."
@@ -785,7 +883,7 @@ def gerar_mensagem_confirmacao_extracao(
     return (
         f"{frase_inicial}\n\n"
         f"{quadro.resumo_markdown}\n\n"
-        "Confirme se os dados acima estão corretos ou informe o que deseja alterar."
+        "Confirme se os dados acima estão corretos. Caso algo não confira, envie uma foto mais nítida ou aguarde o contato do RH."
     )
 
 
@@ -938,8 +1036,8 @@ def validar_dados_confirmados(
             motivo="período de afastamento incompleto",
             codigo_evento="periodo_incompleto",
             mensagem_usuario=(
-                "Preciso das datas de início e fim do afastamento para registrar o atestado. "
-                "Pode informá-las?"
+                "Não consegui identificar as datas de início e fim do afastamento para registrar o atestado. "
+                "Envie uma foto mais nítida ou aguarde o contato do RH."
             ),
             erros_detalhe=["periodo.inicio e periodo.fim são obrigatórios"],
         )
@@ -950,8 +1048,8 @@ def validar_dados_confirmados(
             motivo="data de fim anterior à de início",
             codigo_evento="fim < inicio",
             mensagem_usuario=(
-                "Acho que há um erro nas datas do atestado. "
-                "Pode me confirmar de quando até quando é o afastamento?"
+                "Acho que há um erro nas datas lidas do atestado. "
+                "Envie uma foto mais nítida ou aguarde o contato do RH."
             ),
             erros_detalhe=[f"fim ({fim}) < inicio ({inicio})"],
         )
@@ -962,8 +1060,8 @@ def validar_dados_confirmados(
             motivo="data de emissão posterior ao fim do afastamento",
             codigo_evento="emissao_futura",
             mensagem_usuario=(
-                "A data de emissão do atestado está posterior ao término do afastamento. "
-                "Pode conferir a data de emissão?"
+                "A data de emissão lida no atestado está posterior ao término do afastamento. "
+                "Envie uma foto mais nítida ou aguarde o contato do RH."
             ),
             erros_detalhe=[f"data_emissao ({atestado.data_emissao}) > fim ({fim})"],
         )
@@ -1000,7 +1098,7 @@ def validar_dados_confirmados(
                 codigo_evento="profissional_invalido",
                 mensagem_usuario=(
                     "Os dados do profissional de saúde (conselho, número e UF) "
-                    "parecem incompletos ou inválidos. Pode revisá-los?"
+                    "parecem incompletos ou inválidos. Reenvie uma foto mais nítida ou aguarde o contato do RH."
                 ),
                 erros_detalhe=erros_prof,
             )
@@ -1014,7 +1112,7 @@ def validar_dados_confirmados(
                 mensagem_usuario=(
                     f"O código CID '{atestado.cid}' foi marcado como 'CID Não Encontrada / Inválida' "
                     "(formato esperado: ex. ME84.2 ou M54.5) e a aprovação automática foi bloqueada. "
-                    "Corrija o código CID ou reenvie o documento."
+                    "Reenvie uma foto mais nítida do documento ou aguarde o contato do RH."
                 ),
                 erros_detalhe=[f"CID fora do padrão CID-11/CID-10: {atestado.cid!r}"],
             )
@@ -1025,7 +1123,7 @@ def validar_dados_confirmados(
                 codigo_evento="cid_invalido",
                 mensagem_usuario=(
                     f"O código CID '{atestado.cid}' foi marcado como 'CID Não Encontrada / Inválida' "
-                    "e a aprovação automática foi bloqueada. Corrija o código CID ou reenvie o documento."
+                    "e a aprovação automática foi bloqueada. Reenvie uma foto mais nítida do documento ou aguarde o contato do RH."
                 ),
                 erros_detalhe=[f"CID inexistente na base/API WHO: {atestado.cid!r}"],
             )

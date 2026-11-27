@@ -529,6 +529,7 @@ def _avaliar_execucao_amostra(
         acao="a1.confirmar",
         caso_id=caso_id,
         id_tarefa=f"t32-conf-{caso_id}-{formato}",
+        perfil="rh" if campos_corrigidos else "colaborador",
         registro_inicial=registro_inicial,
         payload={
             "atestado_confirmado": atestado_confirmado,
@@ -715,6 +716,7 @@ def _avaliar_cenario_estendido_baixa_fisica(
                 acao="a1.confirmar",
                 caso_id=caso_id,
                 id_tarefa=f"t32-ext-conf-{idx + 1}",
+                perfil="rh" if campos_corr else "colaborador",
                 registro_inicial=registro_inicial,
                 payload={
                     "atestado_confirmado": atestado_conf,

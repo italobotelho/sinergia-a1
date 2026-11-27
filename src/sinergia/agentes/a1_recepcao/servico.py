@@ -32,6 +32,7 @@ from sinergia.agentes.a1_recepcao.config import A1Config, obter_config_a1
 from sinergia.agentes.a1_recepcao.extrator_llm import (
     analisar_conversa_atestado,
     extrair_atestado_via_llm,
+    gerar_orientacao_reenvio_via_llm,
 )
 from sinergia.agentes.a1_recepcao.ocr import processar_arquivo_atestado
 from sinergia.agentes.a1_recepcao.repositorio import (
@@ -73,6 +74,7 @@ from sinergia.agentes.a1_recepcao.validador import (
     gerar_mensagem_confirmacao_extracao,
     mesclar_atestado_confirmado,
     validar_dados_confirmados,
+    verificar_extracao_apta_confirmacao,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -115,6 +117,7 @@ class _CacheIdempotenciaLimitado:
 
 _CACHE_IDEMPOTENCIA_MODULO = _CacheIdempotenciaLimitado(max_entries=2048)
 _EXTRACOES_PENDENTES_MODULO: dict[tuple[str | int, int, int | None], AtestadoExtraido] = {}
+_TENTATIVAS_EXTRACAO_MODULO: dict[tuple[str | int, int, int | None], int] = {}
 _LOCK_LOCKS_MSG = threading.Lock()
 _LOCKS_POR_MSG: dict[str, threading.RLock] = {}
 
@@ -155,9 +158,88 @@ def limpar_cache_idempotencia() -> None:
     """Limpa os caches de idempotência, repositório padrão e extrações do módulo."""
     _CACHE_IDEMPOTENCIA_MODULO.clear()
     _EXTRACOES_PENDENTES_MODULO.clear()
+    _TENTATIVAS_EXTRACAO_MODULO.clear()
     _criar_repositorio_padrao.cache_clear()
     with _LOCK_LOCKS_MSG:
         _LOCKS_POR_MSG.clear()
+
+
+def _normalizar_texto_comparacao(valor: str | None) -> str | None:
+    if valor is None:
+        return None
+    limpo = valor.strip()
+    return limpo or None
+
+
+def _detectar_adulteracao_colaborador(
+    confirmado: AtestadoExtraido,
+    base: AtestadoExtraido,
+) -> list[str]:
+    """Identifica se o colaborador tentou alterar algum campo em relação à leitura da IA."""
+    alterados: list[str] = []
+    if (
+        "tipo_documento" in confirmado.model_fields_set
+        and confirmado.tipo_documento != base.tipo_documento
+    ):
+        alterados.append("tipo_documento")
+    if (
+        confirmado.nome_no_documento is not None
+        and _normalizar_texto_comparacao(confirmado.nome_no_documento)
+        != _normalizar_texto_comparacao(base.nome_no_documento)
+    ):
+        alterados.append("nome_no_documento")
+    if (
+        confirmado.periodo.inicio is not None
+        and confirmado.periodo.inicio != base.periodo.inicio
+    ):
+        alterados.append("periodo.inicio")
+    if (
+        confirmado.periodo.fim is not None
+        and confirmado.periodo.fim != base.periodo.fim
+    ):
+        alterados.append("periodo.fim")
+    if (
+        confirmado.data_emissao is not None
+        and confirmado.data_emissao != base.data_emissao
+    ):
+        alterados.append("data_emissao")
+    if (
+        confirmado.profissional.conselho is not None
+        and _normalizar_texto_comparacao(confirmado.profissional.conselho)
+        != _normalizar_texto_comparacao(base.profissional.conselho)
+    ):
+        alterados.append("profissional.conselho")
+    if (
+        confirmado.profissional.numero is not None
+        and _normalizar_texto_comparacao(confirmado.profissional.numero)
+        != _normalizar_texto_comparacao(base.profissional.numero)
+    ):
+        alterados.append("profissional.numero")
+    if (
+        confirmado.profissional.uf is not None
+        and _normalizar_texto_comparacao(confirmado.profissional.uf)
+        != _normalizar_texto_comparacao(base.profissional.uf)
+    ):
+        alterados.append("profissional.uf")
+    if (
+        confirmado.profissional.nome is not None
+        and _normalizar_texto_comparacao(confirmado.profissional.nome)
+        != _normalizar_texto_comparacao(base.profissional.nome)
+    ):
+        alterados.append("profissional.nome")
+    if (
+        confirmado.cid is not None
+        and _normalizar_texto_comparacao(confirmado.cid)
+        != _normalizar_texto_comparacao(base.cid)
+    ):
+        alterados.append("cid")
+    if (
+        confirmado.municipio is not None
+        and _normalizar_texto_comparacao(confirmado.municipio)
+        != _normalizar_texto_comparacao(base.municipio)
+    ):
+        alterados.append("municipio")
+    return alterados
 
 
 def _reconstruir_base_de_pendente(
@@ -476,6 +558,7 @@ class ServicoA1:
         cache_idempotencia: Any | None = None,
         extracoes_pendentes: dict[tuple[str | int, int, int | None], AtestadoExtraido]
         | None = None,
+        tentativas_extracao: dict[tuple[str | int, int, int | None], int] | None = None,
     ) -> None:
         self.config = config or obter_config_a1()
         self.repositorio: RepositorioA1Protocol = (
@@ -500,6 +583,9 @@ class ServicoA1:
         self._extracoes_pendentes: dict[
             tuple[str | int, int, int | None], AtestadoExtraido
         ] = extracoes_pendentes if extracoes_pendentes is not None else {}
+        self._tentativas_extracao: dict[
+            tuple[str | int, int, int | None], int
+        ] = tentativas_extracao if tentativas_extracao is not None else {}
 
     def _versao_tabela_cid_diagnostico(self, diag: dict[str, Any] | None) -> str:
         versao_cid = str((diag or {}).get("versao_cid") or "").strip().upper()
@@ -590,7 +676,7 @@ class ServicoA1:
             requer_revisao_humana=True,
             mensagem_tratamento=(
                 "CID não encontrada, inativa ou inválida. Aprovação automática bloqueada; "
-                "corrija o código CID ou reenvie o documento."
+                "reenvie uma foto mais nítida do documento ou aguarde o contato do RH."
             ),
             origem_preenchimento=origem_preench,
             validado_em=validado_em,
@@ -785,25 +871,60 @@ class ServicoA1:
             llm=self.llm,
             config=self.config,
         )
+        id_caso = (
+            tarefa.correlacao.id_caso
+            or (tarefa.registro_inicial.id_caso if tarefa.registro_inicial else None)
+        )
+        saidas = [
+            SaidaMensagem(
+                tipo="mensagem",
+                para=DestinatarioSaida(
+                    perfil=tarefa.contexto.perfil,
+                    id_colaborador=tarefa.contexto.id_colaborador,
+                ),
+                nivel_detalhe="individual",
+                texto=analise.texto_resposta,
+                fontes=[],
+                agendar_para=None,
+            )
+        ]
+        eventos: list[EventoEmitido] = []
+        estado_proposto = "NOVO"
+        if analise.escalar_rh:
+            estado_proposto = "ESCALADO"
+            if "rh" not in analise.texto_resposta.lower():
+                saidas[0].texto = (
+                    f"{analise.texto_resposta.rstrip()} "
+                    "O RH vai entrar em contato com você para dar andamento."
+                ).strip()
+            saidas.append(
+                SaidaMensagem(
+                    tipo="mensagem",
+                    para=DestinatarioSaida(perfil="rh"),
+                    nivel_detalhe="individual",
+                    texto=(
+                        f"Caso #{id_caso or '-'} (colaborador #{tarefa.contexto.id_colaborador}): "
+                        "colaborador solicitou atendimento ou relatou impossibilidade de envio/correção "
+                        "do atestado. Favor entrar em contato e enviar o formulário do RH."
+                    ),
+                    sensivel=False,
+                )
+            )
+            dados_esc: dict[str, Any] = {
+                "id_colaborador": tarefa.contexto.id_colaborador,
+                "motivo": analise.motivo,
+            }
+            if id_caso is not None:
+                dados_esc["id_caso"] = id_caso
+            eventos.append(EventoEmitido(tipo="atestado.escalado_rh", dados=dados_esc))
+
         resultado = ResultadoA1.a_partir_da_tarefa(
             tarefa,
             status="OK",
-            estado_proposto="NOVO",
+            estado_proposto=estado_proposto,
             payload=PayloadConversarResultado(faltando=analise.faltando),
-            saidas=[
-                SaidaMensagem(
-                    tipo="mensagem",
-                    para=DestinatarioSaida(
-                        perfil=tarefa.contexto.perfil,
-                        id_colaborador=tarefa.contexto.id_colaborador,
-                    ),
-                    nivel_detalhe="individual",
-                    texto=analise.texto_resposta,
-                    fontes=[],
-                    agendar_para=None,
-                )
-            ],
-            eventos=[],
+            saidas=saidas,
+            eventos=eventos,
             decisao=decisao,
         )
         return resultado, True
@@ -881,57 +1002,162 @@ class ServicoA1:
             res_ocr, llm=self.llm, config=self.config
         )
 
-        if extraido.legibilidade == "ilegivel":
-            quadro_ilegivel = construir_quadro_revisao_atestado(
-                extraido,
-                [],
-                politica_extrair_cid=self.config.politica_extrair_cid,
+        divergencias: list[DivergenciaCampo] = []
+        cid_valido: str | None = None
+        cid_existe: bool | None = None
+        retorno_validacao_cid: RetornoValidacaoCidFormulario | None = None
+        conselhos_aceitos: Sequence[str] = ("CRM", "CRO", "CRP")
+
+        if extraido.legibilidade != "ilegivel":
+            divergencias = detectar_divergencias(extraido, tarefa.registro_inicial)
+            cid_valido, cid_existe = self._resolver_cid_com_fallback(
+                extraido.cid, origem_preenchimento="A1_RECEPCAO"
             )
-            payload_ileg = {
+            retorno_validacao_cid = self._construir_retorno_validacao_cid()
+            conselhos_aceitos = (
+                self.repositorio.listar_conselhos_validos(
+                    extraido.profissional.uf or "SP"
+                )
+                if hasattr(self.repositorio, "listar_conselhos_validos")
+                else ()
+            ) or ("CRM", "CRO", "CRP")
+            if cid_existe is False and extraido.cid:
+                divergencias.append(
+                    DivergenciaCampo(
+                        campo="cid",
+                        no_documento=extraido.cid,
+                        informado="CID Não Encontrada / Inválida",
+                    )
+                )
+            motivos_falha = verificar_extracao_apta_confirmacao(
+                extraido,
+                validacao_cid=retorno_validacao_cid,
+                conselhos_aceitos=conselhos_aceitos,
+            )
+        else:
+            motivos_falha = ["documento ilegível ou sem conteúdo suficiente"]
+
+        if motivos_falha:
+            chave_caso = self._chave_pendente(tarefa)
+            falha_atual = (
+                payload.tentativa_extracao
+                if payload.tentativa_extracao is not None
+                else self._tentativas_extracao.get(chave_caso, 0) + 1
+            )
+            self._tentativas_extracao[chave_caso] = falha_atual
+            self._extracoes_pendentes.pop(chave_caso, None)
+
+            max_reenvios = self.config.max_tentativas_reenvio_extracao
+            escalado_rh = falha_atual > max_reenvios
+            restantes = max(0, max_reenvios - falha_atual)
+
+            quadro_falha = construir_quadro_revisao_atestado(
+                extraido,
+                divergencias,
+                politica_extrair_cid=self.config.politica_extrair_cid,
+                validacao_cid=retorno_validacao_cid,
+                escalado_rh=escalado_rh,
+                tentativa_extracao=falha_atual,
+                max_tentativas_reenvio=max_reenvios,
+            )
+            payload_falha: dict[str, Any] = {
                 "atestado_extraido": _formatar_atestado_payload(extraido),
-                "divergencias": [],
-                "revisao_colaborador": quadro_ilegivel.model_dump(mode="json"),
+                "divergencias": [d.model_dump(mode="json") for d in divergencias],
+                "revisao_colaborador": quadro_falha.model_dump(mode="json"),
+                "tentativa_extracao": falha_atual,
+                "tentativas_restantes": restantes,
+                "escalado_rh": escalado_rh,
             }
-            PayloadProcessarDocumentoResultado.model_validate(payload_ileg)
-            resultado = ResultadoA1.a_partir_da_tarefa(
+            PayloadProcessarDocumentoResultado.model_validate(payload_falha)
+
+            if not escalado_rh:
+                orientacao, dec_reenvio = gerar_orientacao_reenvio_via_llm(
+                    tentativa_atual=falha_atual,
+                    max_tentativas=max_reenvios,
+                    motivos_falha=motivos_falha,
+                    registro_inicial=tarefa.registro_inicial,
+                    llm=self.llm,
+                    config=self.config,
+                )
+                resultado = ResultadoA1.a_partir_da_tarefa(
+                    tarefa,
+                    status="PRECISA_HUMANO",
+                    estado_proposto="NOVO",
+                    payload=payload_falha,
+                    saidas=[
+                        SaidaMensagem(
+                            tipo="mensagem",
+                            para=DestinatarioSaida(
+                                perfil=tarefa.contexto.perfil,
+                                id_colaborador=id_colaborador,
+                            ),
+                            nivel_detalhe="individual",
+                            texto=orientacao.texto_resposta,
+                        )
+                    ],
+                    eventos=[],
+                    decisao=dec_reenvio,
+                )
+                return resultado, False
+
+            motivos_txt = "; ".join(motivos_falha)
+            dados_esc: dict[str, Any] = {
+                "id_colaborador": id_colaborador,
+                "tentativas": falha_atual,
+                "motivos": motivos_falha,
+            }
+            if id_caso is not None:
+                dados_esc["id_caso"] = id_caso
+
+            resultado_esc = ResultadoA1.a_partir_da_tarefa(
                 tarefa,
                 status="PRECISA_HUMANO",
-                estado_proposto="NOVO",
-                payload=payload_ileg,
+                estado_proposto="ESCALADO",
+                payload=payload_falha,
                 saidas=[
                     SaidaMensagem(
                         tipo="mensagem",
-                        texto=gerar_mensagem_confirmacao_extracao(
-                            extraido,
-                            [],
-                            politica_extrair_cid=self.config.politica_extrair_cid,
+                        para=DestinatarioSaida(
+                            perfil=tarefa.contexto.perfil,
+                            id_colaborador=id_colaborador,
                         ),
-                    )
+                        nivel_detalhe="individual",
+                        texto=(
+                            "Não consegui extrair os dados do seu atestado com segurança "
+                            "após as tentativas de reenvio. Não se preocupe: já encaminhei "
+                            "o caso e o RH vai entrar em contato com você para dar andamento ao registro."
+                        ),
+                    ),
+                    SaidaMensagem(
+                        tipo="mensagem",
+                        para=DestinatarioSaida(perfil="rh"),
+                        nivel_detalhe="individual",
+                        texto=(
+                            f"Caso #{id_caso or '-'} (colaborador #{id_colaborador}): "
+                            f"falha na extração automática após {falha_atual} envio(s) "
+                            f"({motivos_txt}). Favor entrar em contato com o colaborador "
+                            "e enviar o formulário do RH para registro."
+                        ),
+                        sensivel=False,
+                    ),
                 ],
-                eventos=[],
-                decisao=decisao,
+                eventos=[
+                    EventoEmitido(tipo="atestado.escalado_rh", dados=dados_esc)
+                ],
+                decisao=DecisaoAgente(
+                    motivo=f"tentativas esgotadas ({falha_atual}); escalado ao RH",
+                    usou_llm=False,
+                ),
             )
-            return resultado, False
+            return resultado_esc, False
 
-        divergencias = detectar_divergencias(extraido, tarefa.registro_inicial)
-        cid_valido, cid_existe = self._resolver_cid_com_fallback(
-            extraido.cid, origem_preenchimento="A1_RECEPCAO"
-        )
-        retorno_validacao_cid = self._construir_retorno_validacao_cid()
+        self._tentativas_extracao.pop(self._chave_pendente(tarefa), None)
         nome_doenca_cid = (
             self.ultimo_diagnostico_cid.get("nome_doenca")
             or self.ultimo_diagnostico_cid.get("descricao")
             if cid_valido and isinstance(self.ultimo_diagnostico_cid, dict)
             else None
         )
-        if cid_existe is False and extraido.cid:
-            divergencias.append(
-                DivergenciaCampo(
-                    campo="cid",
-                    no_documento=extraido.cid,
-                    informado="CID Não Encontrada / Inválida",
-                )
-            )
         self._guardar_extracao_pendente(tarefa, extraido)
 
         inicio = extraido.periodo.inicio
@@ -1062,6 +1288,24 @@ class ServicoA1:
             base_extraida = _reconstruir_base_de_pendente(
                 pendente_db, repositorio=self.repositorio
             )
+
+        perfil_chamador = tarefa.contexto.perfil.strip().lower()
+        if perfil_chamador not in {"rh", "admin"}:
+            if any(c.strip() for c in payload.campos_corrigidos):
+                raise PermissionError(
+                    "A edição manual de campos do atestado não é permitida para o colaborador. "
+                    "Envie uma foto mais nítida ou aguarde o contato do RH."
+                )
+            if base_extraida is not None:
+                campos_adulterados = _detectar_adulteracao_colaborador(
+                    payload.atestado_confirmado, base_extraida
+                )
+                if campos_adulterados:
+                    raise PermissionError(
+                        "Os dados enviados divergem da leitura automática do atestado "
+                        f"({', '.join(campos_adulterados)}). Alteração manual bloqueada; "
+                        "reenvie uma foto mais nítida ou aguarde o contato do RH."
+                    )
 
         mesclado = mesclar_atestado_confirmado(
             payload.atestado_confirmado, base_extraida
@@ -1256,6 +1500,7 @@ class ServicoA1:
             )
 
         self._extracoes_pendentes.pop(self._chave_pendente(tarefa), None)
+        self._tentativas_extracao.pop(self._chave_pendente(tarefa), None)
 
         motivo_ok = (
             "regras ok; colaborador confirmou o período do documento"
@@ -1445,6 +1690,7 @@ class AgenteA1(ServicoA1):
         cache_idempotencia: Any | None = None,
         extracoes_pendentes: dict[tuple[str | int, int, int | None], AtestadoExtraido]
         | None = None,
+        tentativas_extracao: dict[tuple[str | int, int, int | None], int] | None = None,
         retornar_modelo: bool = False,
     ) -> None:
         cfg = config or obter_config_a1()
@@ -1466,6 +1712,7 @@ class AgenteA1(ServicoA1):
             cliente_cid=cliente_cid,
             cache_idempotencia=cache_idempotencia,
             extracoes_pendentes=extracoes_pendentes,
+            tentativas_extracao=tentativas_extracao,
         )
 
     def executar(
@@ -1493,6 +1740,7 @@ def executar(
         cliente_cid=cliente_cid,
         cache_idempotencia=_CACHE_IDEMPOTENCIA_MODULO,
         extracoes_pendentes=_EXTRACOES_PENDENTES_MODULO,
+        tentativas_extracao=_TENTATIVAS_EXTRACAO_MODULO,
     )
     return servico.executar(tarefa)
 

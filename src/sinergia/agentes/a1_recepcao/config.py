@@ -33,6 +33,7 @@ class A1Config:
     politica_cid_modo: str = "extrair_restrito"
     limiar_confianca_campo: float = 0.8
     prazo_entrega_fisica_dias_uteis: int = 2
+    max_tentativas_reenvio_extracao: int = 2
     atestados_storage_dir: Path = Path(".storage/atestados")
     max_arquivo_bytes: int = 10 * 1024 * 1024
     max_paginas_pdf: int = 5
@@ -52,6 +53,8 @@ class A1Config:
     def __post_init__(self) -> None:
         if self.llm_timeout_segundos <= 0:
             raise ValueError("llm_timeout_segundos deve ser maior que zero.")
+        if self.max_tentativas_reenvio_extracao < 0:
+            raise ValueError("max_tentativas_reenvio_extracao não pode ser negativo.")
         if self.max_arquivo_bytes <= 0:
             raise ValueError("max_arquivo_bytes deve ser maior que zero.")
         if self.max_paginas_pdf <= 0:
@@ -99,6 +102,9 @@ class A1Config:
             ),
             prazo_entrega_fisica_dias_uteis=int(
                 os.getenv("PRAZO_ENTREGA_FISICA_DIAS_UTEIS", "2")
+            ),
+            max_tentativas_reenvio_extracao=int(
+                os.getenv("MAX_TENTATIVAS_REENVIO_EXTRACAO", "2")
             ),
             atestados_storage_dir=Path(
                 os.getenv("ATESTADOS_STORAGE_DIR", ".storage/atestados")
