@@ -436,17 +436,23 @@ def renderizar_stepper_estados(
     """Renderiza o stepper visual do ciclo de vida A0 <-> A1."""
     etapas = [
         ("NOVO", "1. NOVO"),
-        ("RECEBIDO", "2. RECEBIDO (HITL)" if aguardando_hitl else "2. RECEBIDO"),
+        ("RECEBIDO", "2. RECEBIDO (CONFERÊNCIA)" if aguardando_hitl else "2. RECEBIDO"),
         ("VALIDADO", "3. VALIDADO"),
         ("BAIXA", "4. BAIXA FÍSICA"),
     ]
+    if estado_atual == "ESCALADO":
+        etapas.append(("ESCALADO", "ESCALADO (RH)"))
     itens_html: list[str] = []
     for chave, rotulo in etapas:
         classe = "sinergia-step"
         if chave == "BAIXA" and baixa_registrada:
             classe += " sinergia-step--ativo"
         elif chave == estado_atual:
-            classe += " sinergia-step--hitl" if (chave == "RECEBIDO" and aguardando_hitl) else " sinergia-step--ativo"
+            classe += (
+                " sinergia-step--hitl"
+                if ((chave == "RECEBIDO" and aguardando_hitl) or chave == "ESCALADO")
+                else " sinergia-step--ativo"
+            )
         itens_html.append(f'<span class="{classe}">{html.escape(rotulo)}</span>')
     return f'<div class="sinergia-stepper">{"".join(itens_html)}</div>'
 

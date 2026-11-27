@@ -163,6 +163,7 @@ class ClienteConexaoA0A1:
         repositorio_memoria: RepositorioA1Memoria | None = None,
         cache_idempotencia: dict[str, Any] | Any | None = None,
         extracoes_pendentes: dict[Any, Any] | None = None,
+        tentativas_extracao: dict[Any, int] | None = None,
         http_client: Any | None = None,
         cliente_cid: ClienteCidProtocol | None = None,
     ) -> None:
@@ -181,6 +182,9 @@ class ClienteConexaoA0A1:
         self._extracoes_pendentes = (
             extracoes_pendentes if extracoes_pendentes is not None else {}
         )
+        self._tentativas_extracao = (
+            tentativas_extracao if tentativas_extracao is not None else {}
+        )
         self._http_client = http_client
         self._cliente_cid = cliente_cid
 
@@ -198,6 +202,7 @@ class ClienteConexaoA0A1:
             cliente_cid=self._cliente_cid,
             cache_idempotencia=self._cache_idempotencia,
             extracoes_pendentes=self._extracoes_pendentes,
+            tentativas_extracao=self._tentativas_extracao,
             retornar_modelo=self.retornar_modelo,
         )
 

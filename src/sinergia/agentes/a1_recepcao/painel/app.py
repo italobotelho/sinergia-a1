@@ -34,7 +34,6 @@ from sinergia.agentes.a1_recepcao.painel.diagnostico import (
 from sinergia.agentes.a1_recepcao.painel.emulador_a0 import (
     EstadoCasoSimulado,
     aplicar_resultado_ao_caso,
-    calcular_campos_corrigidos,
     carregar_fixtures_oficiais,
     comparar_com_esperado,
     criar_caso_padrao,
@@ -44,13 +43,11 @@ from sinergia.agentes.a1_recepcao.painel.emulador_a0 import (
     montar_tarefa_confirmar,
     montar_tarefa_conversar,
     montar_tarefa_processar_documento,
-    resumir_diff_edicao,
     salvar_upload_temporario,
 )
 from sinergia.agentes.a1_recepcao.painel.tema import (
     VarianteBadge,
     aplicar_estilo_painel,
-    renderizar_alerta_diff,
     renderizar_badge_origem_cid,
     renderizar_badge_status,
     renderizar_barra_status_topo,
@@ -62,7 +59,6 @@ from sinergia.agentes.a1_recepcao.painel.tema import (
 from sinergia.agentes.a1_recepcao.repositorio import RepositorioA1Memoria
 from sinergia.agentes.a1_recepcao.schemas import AtestadoExtraido, DivergenciaCampo
 from sinergia.agentes.a1_recepcao.validador import (
-    UFS_BRASIL,
     construir_quadro_revisao_atestado,
 )
 
@@ -86,6 +82,8 @@ def _inicializar_estado() -> None:
         st.session_state.painel_cache_idempotencia = {}
     if "painel_extracoes_pendentes" not in st.session_state:
         st.session_state.painel_extracoes_pendentes = {}
+    if "painel_tentativas_extracao" not in st.session_state:
+        st.session_state.painel_tentativas_extracao = {}
     if "painel_diagnostico" not in st.session_state:
         st.session_state.painel_diagnostico = []
     if "painel_metricas_sec10" not in st.session_state:
@@ -200,6 +198,7 @@ def _renderizar_sidebar() -> tuple[ClienteConexaoA0A1, dict[str, Any]]:
             st.session_state.painel_repo_memoria = RepositorioA1Memoria()
             st.session_state.painel_cache_idempotencia = {}
             st.session_state.painel_extracoes_pendentes = {}
+            st.session_state.painel_tentativas_extracao = {}
             st.success("Repositório em memória reiniciado.")
 
         st.divider()
@@ -258,6 +257,14 @@ def _renderizar_sidebar() -> tuple[ClienteConexaoA0A1, dict[str, Any]]:
             value=int(cfg_base.prazo_entrega_fisica_dias_uteis),
             key="sb_prazo_dias",
         )
+        max_tentativas_reenvio = st.slider(
+            "MAX_TENTATIVAS_REENVIO_EXTRACAO",
+            min_value=0,
+            max_value=5,
+            value=int(cfg_base.max_tentativas_reenvio_extracao),
+            key="sb_max_tentativas_reenvio",
+            help="Quantidade de conversas da LLM solicitando nova foto antes de escalar ao RH.",
+        )
         max_paginas_pdf = st.slider(
             "MAX_PAGINAS_PDF",
             min_value=1,
@@ -295,6 +302,7 @@ def _renderizar_sidebar() -> tuple[ClienteConexaoA0A1, dict[str, Any]]:
             politica_cid_modo=politica_cid_modo,
             limiar_confianca_campo=float(limiar_confianca),
             prazo_entrega_fisica_dias_uteis=int(prazo_dias),
+            max_tentativas_reenvio_extracao=int(max_tentativas_reenvio),
             max_paginas_pdf=int(max_paginas_pdf),
             who_icd_enabled=who_icd_enabled,
         )
@@ -313,6 +321,7 @@ def _renderizar_sidebar() -> tuple[ClienteConexaoA0A1, dict[str, Any]]:
                     f"POLITICA_CID={config_ativa.politica_cid_modo}",
                     f"LIMIAR_CONFIANCA_CAMPO={config_ativa.limiar_confianca_campo}",
                     f"PRAZO_ENTREGA_FISICA_DIAS_UTEIS={config_ativa.prazo_entrega_fisica_dias_uteis}",
+                    f"MAX_TENTATIVAS_REENVIO_EXTRACAO={config_ativa.max_tentativas_reenvio_extracao}",
                     f"ATESTADOS_STORAGE_DIR={config_ativa.atestados_storage_dir}",
                     f"MAX_PAGINAS_PDF={config_ativa.max_paginas_pdf}",
                     f"WHO_ICD_ENABLED={str(config_ativa.who_icd_enabled).lower()}",
@@ -333,6 +342,7 @@ def _renderizar_sidebar() -> tuple[ClienteConexaoA0A1, dict[str, Any]]:
         repositorio_memoria=st.session_state.painel_repo_memoria,
         cache_idempotencia=st.session_state.painel_cache_idempotencia,
         extracoes_pendentes=st.session_state.painel_extracoes_pendentes,
+        tentativas_extracao=st.session_state.painel_tentativas_extracao,
     )
     return cliente, {
         "modo_transporte": modo_transporte,
@@ -352,32 +362,11 @@ def _obter_caso_ativo() -> EstadoCasoSimulado:
     return casos[id_ativo]
 
 
-def _limpar_widgets_edicao_caso(id_caso: int) -> None:
-    prefixos = (
-        f"hitl_tipo_{id_caso}",
-        f"hitl_nome_{id_caso}",
-        f"hitl_ini_{id_caso}",
-        f"hitl_fim_{id_caso}",
-        f"hitl_emissao_{id_caso}",
-        f"hitl_cons_{id_caso}",
-        f"hitl_num_{id_caso}",
-        f"hitl_uf_{id_caso}",
-        f"hitl_prof_nome_{id_caso}",
-        f"hitl_mun_{id_caso}",
-        f"hitl_cid_{id_caso}",
-        f"toggle_editar_{id_caso}",
-    )
-    for chave in prefixos:
-        st.session_state.pop(chave, None)
-
-
 def _registrar_troca_no_caso(troca: RegistroTrocaProtocolo) -> None:
     caso = _obter_caso_ativo()
     atualizado = aplicar_resultado_ao_caso(caso, troca)
     st.session_state.painel_casos[atualizado.id_caso] = atualizado
     st.session_state.painel_ultimo_replay = None
-    if troca.acao == "a1.processar_documento":
-        _limpar_widgets_edicao_caso(atualizado.id_caso)
 
 
 def _parse_data_iso(valor: Any) -> date | None:
@@ -502,7 +491,9 @@ def _renderizar_aba_simulador(
         if st.button("Limpar histórico do caso", key="sim_btn_limpar_caso"):
             cid_atual = st.session_state.painel_id_caso_ativo
             casos[cid_atual] = criar_caso_padrao(cid_atual)
-            _limpar_widgets_edicao_caso(cid_atual)
+            for chave in list(st.session_state.painel_tentativas_extracao.keys()):
+                if len(chave) == 3 and chave[2] == cid_atual:
+                    st.session_state.painel_tentativas_extracao.pop(chave, None)
             st.session_state.painel_ultimo_replay = None
             st.rerun()
 
@@ -710,10 +701,25 @@ def _renderizar_aba_simulador(
             with st.container(border=True):
                 st.caption(revisao.get("instrucao_colaborador", ""))
 
-                if legibilidade == "ilegivel":
+                if caso.escalado_rh or caso.estado_atual == "ESCALADO":
+                    st.warning(
+                        "Atendimento encaminhado ao RH: não foi possível concluir a leitura automática "
+                        "com segurança (ou você solicitou apoio humano). **O RH vai entrar em contato com você** "
+                        "para dar andamento ao registro e enviar o formulário apropriado, se necessário. "
+                        "Nenhum registro editável foi liberado para o colaborador."
+                    )
+                elif legibilidade == "ilegivel" or revisao.get("requer_novo_arquivo"):
+                    tent_atual = revisao.get("tentativa_extracao") or caso.tentativas_extracao
+                    max_tent = revisao.get("max_tentativas_reenvio") or cfg.max_tentativas_reenvio_extracao
+                    info_tent = (
+                        f" (Orientação de reenvio {tent_atual} de {max_tent})"
+                        if tent_atual and max_tent
+                        else ""
+                    )
                     st.error(
-                        "Documento ilegível ou sem conteúdo suficiente. Nenhum dado foi gravado no "
-                        "banco (`0` registros em `afastamento.atestado`). Envie uma foto ou PDF mais nítido."
+                        f"Leitura insuficiente ou inválida{info_tent}. Nenhum dado foi gravado no "
+                        "banco (`0` registros em `afastamento.atestado`). "
+                        "Envie uma foto ou PDF mais nítido na Etapa 2."
                     )
 
                 sp_doc, sp_dados = st.columns([0.85, 1.45], gap="medium")
@@ -757,7 +763,7 @@ def _renderizar_aba_simulador(
                     if baixos:
                         st.info(
                             f"Campos com confiança < {cfg.limiar_confianca_campo:.2f} "
-                            f"(esvaziados para preenchimento manual): {', '.join(baixos)}"
+                            f"(esvaziados por segurança): {', '.join(baixos)}"
                         )
 
                     diag_cid_card = _obter_diagnostico_cid_para_card(
@@ -774,22 +780,15 @@ def _renderizar_aba_simulador(
                                 unsafe_allow_html=True,
                             )
 
-                if caso.aguardando_hitl and legibilidade == "ok":
+                if (
+                    caso.aguardando_hitl
+                    and not caso.escalado_rh
+                    and legibilidade == "ok"
+                    and not revisao.get("requer_novo_arquivo")
+                ):
                     st.divider()
                     atestado_direto = _montar_atestado_limpo(ext)
                     permite_direto = bool(revisao.get("permite_confirmar_direto", True))
-                    validacao_cid_rev = revisao.get("validacao_cid") or {}
-                    cid_bloqueada_4b = bool(
-                        validacao_cid_rev.get("bloqueia_aprovacao_automatica")
-                        or (caso.ultimo_diagnostico_cid or {}).get("bloqueia_aprovacao_automatica")
-                    )
-                    if cid_bloqueada_4b:
-                        st.error(
-                            "A aprovação automática do formulário foi bloqueada porque o código CID "
-                            "não foi encontrado ou é inválido/inativo. Corrija o código em modo de "
-                            "edição ou reenvie o documento.",
-                            title="CID Não Encontrada / Inválida (4B)",
-                        )
                     act_c1, act_c2 = st.columns([1.4, 1.2])
                     with act_c1:
                         if st.button(
@@ -804,186 +803,19 @@ def _renderizar_aba_simulador(
                             _registrar_troca_no_caso(troca_conf)
                             st.rerun()
                     with act_c2:
-                        modo_editar = st.toggle(
-                            "✏️ Alterar / Corrigir informações lidas",
-                            value=False,
-                            key=f"toggle_editar_{caso.id_caso}",
-                        )
-
-                    if not permite_direto and not cid_bloqueada_4b:
-                        st.warning(
-                            "Preencha ou corrija as datas obrigatórias do afastamento antes de confirmar."
-                        )
-
-                    if modo_editar:
-                        ext_per = ext.get("periodo") or {}
-                        ext_prof = ext.get("profissional") or {}
-                        opcoes_tipo = ["atestado_medico", "declaracao_comparecimento", "outro"]
-                        tipo_atual = ext.get("tipo_documento", "atestado_medico")
-                        idx_tipo = opcoes_tipo.index(tipo_atual) if tipo_atual in opcoes_tipo else 0
-
-                        opcoes_cons = ["", "CRM", "CRO", "CRP"]
-                        cons_atual = str(ext_prof.get("conselho") or "").upper()
-                        if cons_atual and cons_atual not in opcoes_cons:
-                            opcoes_cons.append(cons_atual)
-                        idx_cons = opcoes_cons.index(cons_atual) if cons_atual in opcoes_cons else 0
-
-                        opcoes_uf = ["", *sorted(UFS_BRASIL)]
-                        uf_atual = str(ext_prof.get("uf") or "").upper()
-                        idx_uf = opcoes_uf.index(uf_atual) if uf_atual in opcoes_uf else 0
-
-                        h_c1, h_c2 = st.columns(2)
-                        with h_c1:
-                            ed_tipo = st.selectbox(
-                                "Tipo de documento",
-                                options=opcoes_tipo,
-                                index=idx_tipo,
-                                key=f"hitl_tipo_{caso.id_caso}",
+                        if st.button(
+                            "🔄 Dados incorretos — Falar com o RH",
+                            key=f"btn_escalar_rh_{caso.id_caso}",
+                            type="secondary",
+                            width="stretch",
+                        ):
+                            t_rh = montar_tarefa_conversar(
+                                caso,
+                                "Os dados lidos não conferem e não tenho outra foto, preciso falar com o RH.",
                             )
-                            ed_nome = st.text_input(
-                                "Paciente no documento",
-                                value=ext.get("nome_no_documento") or "",
-                                key=f"hitl_nome_{caso.id_caso}",
-                            )
-                            ed_ini = st.date_input(
-                                "Início do afastamento",
-                                value=_parse_data_iso(ext_per.get("inicio")),
-                                format="DD/MM/YYYY",
-                                key=f"hitl_ini_{caso.id_caso}",
-                            )
-                            ed_fim = st.date_input(
-                                "Término do afastamento",
-                                value=_parse_data_iso(ext_per.get("fim")),
-                                format="DD/MM/YYYY",
-                                key=f"hitl_fim_{caso.id_caso}",
-                            )
-                            if ed_ini is not None and ed_fim is not None:
-                                dias_prev = (ed_fim - ed_ini).days + 1
-                                if dias_prev > 0:
-                                    st.caption(f"Duração calculada: **{dias_prev} dia(s)**")
-                                else:
-                                    st.error("A data de término está anterior à de início.")
-                            ed_emissao = st.date_input(
-                                "Data de emissão",
-                                value=_parse_data_iso(ext.get("data_emissao")),
-                                format="DD/MM/YYYY",
-                                key=f"hitl_emissao_{caso.id_caso}",
-                            )
-                        with h_c2:
-                            ed_conselho = st.selectbox(
-                                "Conselho profissional",
-                                options=opcoes_cons,
-                                index=idx_cons,
-                                key=f"hitl_cons_{caso.id_caso}",
-                            )
-                            ed_numero = st.text_input(
-                                "Número do registro",
-                                value=ext_prof.get("numero") or "",
-                                key=f"hitl_num_{caso.id_caso}",
-                            )
-                            ed_uf = st.selectbox(
-                                "UF do profissional",
-                                options=opcoes_uf,
-                                index=idx_uf,
-                                key=f"hitl_uf_{caso.id_caso}",
-                            )
-                            ed_prof_nome = st.text_input(
-                                "Nome do profissional",
-                                value=ext_prof.get("nome") or "",
-                                key=f"hitl_prof_nome_{caso.id_caso}",
-                            )
-                            ed_mun = st.text_input(
-                                "Município",
-                                value=ext.get("municipio") or "",
-                                key=f"hitl_mun_{caso.id_caso}",
-                            )
-                            cid_manual_invalida = False
-                            if cfg.politica_extrair_cid:
-                                ed_cid = st.text_input(
-                                    "CID-11 / CID-10 (opcional)",
-                                    value=ext.get("cid") or "",
-                                    key=f"hitl_cid_{caso.id_caso}",
-                                    help="Validado em afastamento.cid / API OMS com atualização da descrição oficial para conferência.",
-                                )
-                                if ed_cid.strip():
-                                    diag_manual_cid = cliente.consultar_cid(
-                                        ed_cid.strip(),
-                                        origem_preenchimento="MANUAL",
-                                    )
-                                    st.markdown(
-                                        renderizar_card_origem_cid(diag_manual_cid),
-                                        unsafe_allow_html=True,
-                                    )
-                                    if diag_manual_cid.get("valido") is False:
-                                        cid_manual_invalida = True
-                                        st.error(
-                                            "Código CID não encontrado ou inválido/inativo. "
-                                            "Corrija o CID, deixe o campo em branco ou reenvie o documento.",
-                                            title="CID Não Encontrada / Inválida",
-                                        )
-                            else:
-                                ed_cid = ""
-                                st.caption("Política LGPD (`nao_extrair`): CID não coletado.")
-
-                        editado = {
-                            "tipo_documento": ed_tipo,
-                            "legibilidade": "ok",
-                            "nome_no_documento": ed_nome.strip() or None,
-                            "periodo": {
-                                "inicio": ed_ini.isoformat() if ed_ini is not None else None,
-                                "fim": ed_fim.isoformat() if ed_fim is not None else None,
-                            },
-                            "data_emissao": (
-                                ed_emissao.isoformat() if ed_emissao is not None else None
-                            ),
-                            "profissional": {
-                                "conselho": ed_conselho.strip() or None,
-                                "numero": ed_numero.strip() or None,
-                                "uf": ed_uf.strip() or None,
-                                "nome": ed_prof_nome.strip() or None,
-                            },
-                            "cid": ed_cid.strip() or None,
-                            "municipio": ed_mun.strip() or None,
-                        }
-                        diffs_edicao = resumir_diff_edicao(ext, editado)
-                        campos_corr = calcular_campos_corrigidos(ext, editado)
-                        if diffs_edicao:
-                            st.markdown(
-                                renderizar_alerta_diff(diffs_edicao),
-                                unsafe_allow_html=True,
-                            )
-                            st.caption(
-                                f"Alterações detectadas (`campos_corrigidos={campos_corr}`) "
-                                "→ origem registrada será **MANUAL**."
-                            )
-                        else:
-                            st.caption("Nenhuma alteração em relação à leitura da IA → origem **IA**.")
-
-                        b1, b2 = st.columns(2)
-                        with b1:
-                            if st.button(
-                                "💾 Salvar Alterações e Confirmar (a1.confirmar)",
-                                key=f"btn_conf_editado_{caso.id_caso}",
-                                type="primary",
-                                disabled=cid_manual_invalida,
-                                width="stretch",
-                            ):
-                                t_conf_ed = montar_tarefa_confirmar(caso, editado, campos_corr)
-                                troca_conf_ed = cliente.enviar_tarefa(t_conf_ed)
-                                _registrar_troca_no_caso(troca_conf_ed)
-                                st.rerun()
-                        with b2:
-                            if st.button(
-                                "Simular datas inválidas (fim < inicio)",
-                                key=f"btn_inv_{caso.id_caso}",
-                                width="stretch",
-                            ):
-                                inv = copy.deepcopy(editado)
-                                inv["periodo"] = {"inicio": "2026-11-11", "fim": "2026-11-09"}
-                                t_inv = montar_tarefa_confirmar(caso, inv, ["periodo.fim"])
-                                troca_inv = cliente.enviar_tarefa(t_inv)
-                                _registrar_troca_no_caso(troca_inv)
-                                st.rerun()
+                            troca_rh = cliente.enviar_tarefa(t_rh)
+                            _registrar_troca_no_caso(troca_rh)
+                            st.rerun()
 
         with st.expander(
             "4. Baixa Física pelo RH (`a1.registrar_baixa_fisica`)",

@@ -63,6 +63,9 @@ class EstadoCasoSimulado(BaseModel):
     prazo_entrega_fisica: str | None = None
     prazos_legais: list[str] = Field(default_factory=list)
     baixa_registrada: bool = False
+    tentativas_extracao: int = 0
+    tentativas_restantes: int | None = None
+    escalado_rh: bool = False
     mensagens_chat: list[dict[str, Any]] = Field(default_factory=list)
     trocas: list[RegistroTrocaProtocolo] = Field(default_factory=list)
 
@@ -409,6 +412,9 @@ def aplicar_resultado_ao_caso(
             novo.mensagens_chat.append(
                 {"papel": "colaborador", "texto": str(texto_usuario), "acao": troca.acao}
             )
+        if estado_proposto == "ESCALADO":
+            novo.escalado_rh = True
+            novo.aguardando_hitl = False
     elif troca.acao == "a1.processar_documento":
         uri = (troca.tarefa.get("payload") or {}).get("arquivo_uri")
         novo.ultimo_arquivo_uri = uri
@@ -423,8 +429,15 @@ def aplicar_resultado_ao_caso(
             novo.ultimo_atestado_extraido = payload["atestado_extraido"]
             novo.ultima_revisao_colaborador = payload.get("revisao_colaborador")
             novo.ultimas_divergencias = list(payload.get("divergencias") or [])
-            if novo.ultimo_atestado_extraido.get("legibilidade") == "ok":
+            if status == "PRECISA_HUMANO" and estado_proposto == "RECEBIDO":
                 novo.tem_documento = True
+                novo.tentativas_extracao = 0
+                novo.tentativas_restantes = None
+                novo.escalado_rh = False
+            else:
+                novo.tentativas_extracao = int(payload.get("tentativa_extracao") or 0)
+                novo.tentativas_restantes = payload.get("tentativas_restantes")
+                novo.escalado_rh = bool(payload.get("escalado_rh", False))
     elif troca.acao == "a1.confirmar":
         if status == "OK" and estado_proposto == "VALIDADO":
             novo.id_atestado_confirmado = payload.get("id_atestado")
@@ -441,7 +454,7 @@ def aplicar_resultado_ao_caso(
 
     if status == "PRECISA_HUMANO" and estado_proposto == "RECEBIDO":
         novo.aguardando_hitl = True
-    elif status == "PRECISA_HUMANO" and estado_proposto == "NOVO":
+    elif status == "PRECISA_HUMANO" and estado_proposto in {"NOVO", "ESCALADO"}:
         novo.aguardando_hitl = False
 
     for saida in res.get("saidas") or []:
