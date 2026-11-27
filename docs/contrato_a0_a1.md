@@ -109,13 +109,17 @@ Dados cadastrais e de abertura do caso enviados pelo A0 (usados pelo A1 para sau
 | `arquivo_uri` | `str` | **Sim** | Caminho local ou URI `file://` no armazenamento privado |
 | `mime` | `str \| None` | Não (`None`) | Valores suportados pelo OCR: **`"image/png"`**, **`"image/jpeg"`**, **`"application/pdf"`** |
 | `sha256` | `str \| None` | Não (`None`) | Hash SHA-256 hexadecimal do arquivo para conferência de integridade |
+| `tentativa_extracao` | `int \| None` | Não (`None`) | Número opcional da tentativa controlada pelo A0 (quando omitido, o A1 controla por caso até `MAX_TENTATIVAS_REENVIO_EXTRACAO=2`) |
 
 #### Saída (`PayloadProcessarDocumentoResultado`: A1 → A0)
 | Campo | Tipo | Obrigatório | Descrição | Branch |
 | :--- | :--- | :---: | :--- | :--- |
 | `atestado_extraido` | `AtestadoExtraido` | **Sim** | Dados estruturados extraídos do documento (ver §2.2.1) | Todas |
 | `divergencias` | `list[DivergenciaCampo]` | Não (`[]`) | Divergências entre o documento e `registro_inicial` (ver §2.2.2) | Todas |
-| `revisao_colaborador` | `QuadroRevisaoAtestado \| None` | Não (`None`) | Espelho completo de revisão para o frontend/colaborador (ver §2.2.3) | `feat/a1-recepcao`, `feat/api-cid` |
+| `revisao_colaborador` | `QuadroRevisaoAtestado \| None` | Não (`None`) | Espelho somente leitura de revisão para o frontend/colaborador (ver §2.2.3) | `feat/a1-recepcao`, `feat/api-cid` |
+| `tentativa_extracao` | `int \| None` | Não (`None`) | Presente quando a leitura falha: número da tentativa atual | Atual |
+| `tentativas_restantes` | `int \| None` | Não (`None`) | Reenvios guiados pela LLM ainda disponíveis antes de escalar ao RH | Atual |
+| `escalado_rh` | `bool` | Não (`false`) | `true` quando as tentativas foram esgotadas e o caso foi encaminhado ao RH | Atual |
 
 #### 2.2.1 Estrutura `AtestadoExtraido` (usada na saída de `a1.processar_documento` e na entrada de `a1.confirmar`)
 
@@ -155,8 +159,11 @@ Dados cadastrais e de abertura do caso enviados pelo A0 (usados pelo A1 para sau
 | `resumo_markdown` | `str` | Resumo em Markdown dos dados lidos | `feat/a1-recepcao`, `feat/api-cid` |
 | `itens` | `list[ItemRevisaoCampo]` | Lista ordenada de campos (`campo`, `rotulo`, `valor_lido`, `valor_exibicao`, `valor_informado_antes`, `confianca`, `status`, `editavel`, `obrigatorio`).<br>Valores fixos de `status`: **`"lido_ok"`** \| **`"divergente"`** \| **`"baixa_confianca"`** \| **`"nao_identificado"`** | `feat/a1-recepcao`, `feat/api-cid` |
 | `permite_confirmar_direto` | `bool` | **`true`** \| **`false`** | `feat/a1-recepcao`, `feat/api-cid` |
-| `permite_editar` | `bool` | **`true`** \| **`false`** | `feat/a1-recepcao`, `feat/api-cid` |
+| `permite_editar` | `bool` | **`false`** (formulário removido para colaborador) | Atual |
 | `requer_novo_arquivo` | `bool` | **`true`** \| **`false`** | `feat/a1-recepcao`, `feat/api-cid` |
+| `escalado_rh` | `bool` | **`true`** \| **`false`** (omitido quando `false`) | Atual |
+| `tentativa_extracao` | `int \| None` | Número da tentativa quando há falha de leitura | Atual |
+| `max_tentativas_reenvio` | `int \| None` | Limite configurado (`2` por padrão) | Atual |
 | `validacao_cid` | `RetornoValidacaoCidFormulario \| None` | Ver §2.2.4 (excluído se `None`) | `feat/api-cid` |
 
 #### 2.2.4 Estrutura `RetornoValidacaoCidFormulario` (`validacao_cid` — `feat/api-cid`)
@@ -181,11 +188,13 @@ Presente em `revisao_colaborador.validacao_cid` (quando há CID) e nos payloads 
 
 ### 2.3 Ação `a1.confirmar`
 
+> **Regra antifraude:** para `contexto.perfil == "colaborador"`, o formulário manual está desabilitado e qualquer tentativa de enviar `campos_corrigidos` ou alterar valores em relação à extração da IA é bloqueada com `ERRO` / `NAO_AUTORIZADO`. Edições com `origem = "MANUAL"` são restritas a `perfil in {"rh", "admin"}`.
+
 #### Entrada (`PayloadConfirmarTarefa`: A0 → A1)
 | Campo | Tipo | Obrigatório | Descrição |
 | :--- | :--- | :---: | :--- |
-| `atestado_confirmado` | `AtestadoExtraido` | **Sim** | Campos confirmados ou corrigidos pelo colaborador (aceita objeto parcial; o A1 mescla com a extração pendente) |
-| `campos_corrigidos` | `list[str]` | Não (`[]`) | Lista com os nomes dos campos alterados manualmente pelo colaborador (se não vazia, `origem` vira `"MANUAL"`; se vazia, `"IA"`) |
+| `atestado_confirmado` | `AtestadoExtraido` | **Sim** | Campos confirmados pelo colaborador (ou corrigidos pelo RH; aceita objeto parcial; o A1 mescla com a extração pendente) |
+| `campos_corrigidos` | `list[str]` | Não (`[]`) | Lista com os nomes dos campos alterados manualmente pelo RH (bloqueado para colaborador; se não vazia para RH/admin, `origem` vira `"MANUAL"`) |
 
 #### Saída Válida (`PayloadConfirmarValidoResultado`: A1 → A0)
 | Campo | Tipo | Valor Fixo / Possibilidades | Branch |
@@ -267,7 +276,8 @@ Presente em `revisao_colaborador.validacao_cid` (quando há CID) e nos payloads 
 
 | `tipo` (Fixo) | Quando é emitido | Campos em `dados` |
 | :--- | :--- | :--- |
-| **`"atestado.extraido"`** | `a1.processar_documento` com documento legível e não duplicado | `id_caso` (se disponível) |
+| **`"atestado.extraido"`** | `a1.processar_documento` com documento legível, válido e não duplicado | `id_caso` (se disponível) |
+| **`"atestado.escalado_rh"`** | Falha na extração após 2 tentativas de reenvio pela LLM ou solicitação de atendimento humano em `a1.conversar` | `id_colaborador`, `tentativas`/`motivo`, `motivos`, `id_caso` |
 | **`"atestado.invalido"`** | `a1.confirmar` com falha de validação | `motivo`: **`"periodo_incompleto"`** \| **`"fim < inicio"`** \| **`"emissao_futura"`** \| **`"colaborador_inativo"`** \| **`"profissional_invalido"`** \| **`"cid_invalido"`**; `id_caso` (se disponível) |
 | **`"atestado.registrado"`** | `a1.confirmar` válido e confirmado no banco | `id_atestado` (`int`), `dias` (`int`), `prazos_legais` (`list[str]` em `feat/a1-recepcao`+), `id_caso` (se disponível) |
 | **`"atestado.baixa_registrada"`** | `a1.registrar_baixa_fisica` concluído | `id_atestado` (`int`) |

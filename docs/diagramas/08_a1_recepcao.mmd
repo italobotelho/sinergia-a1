@@ -4,13 +4,15 @@ flowchart TD
     AU -- Sim --> SE[Sessão com id_colaborador]
     SE --> UP[Upload do atestado]
     UP --> EX[LLM extrai campos com saída estruturada]
-    EX --> LG{Leitura confiável?}
-    LG -- Não --> RE[Solicita nova foto]
+    EX --> LG{Leitura confiável e válida?}
+    LG -- Não --> TT{Tentativas de reenvio < 2?}
+    TT -- Sim --> RE[LLM conversa 1ª/2ª vez pedindo foto mais nítida]
     RE --> UP
+    TT -- Não --> ESC[Escala ao RH - estado ESCALADO\nAvisa que o RH entrará em contato]
+    ESC --> FRH[RH entra em contato e envia formulário se necessário]
     LG -- Sim --> VR[Valida registro profissional e CID]
-    VR --> CF{Colaborador confirma os dados? Fluxo pausado}
+    VR --> CF{Colaborador confirma dados exatos? Espelho somente leitura}
     CF -- Sim --> GR[(atestado CONFIRMADO, origem IA)]
-    CF -- Não --> FM[Formulário de correção]
-    FM --> GR2[(atestado CONFIRMADO, origem MANUAL)]
+    CF -- Não --> RH2[Solicita reenvio ou encaminha ao RH]
+    RH2 --> ESC
     GR --> MF[A0 confirma o registro e pede a entrega do atestado físico ao RH]
-    GR2 --> MF
